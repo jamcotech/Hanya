@@ -2,7 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer';
 import { z } from 'zod';
 import { env } from '../config/env.js';
-import { getDb } from '../db/database.js';
+import { dbAll, dbGet, dbRun, dbTransaction } from '../db/adapter.js';
 import { requireAdmin } from '../middleware/auth.js';
 import {
   isAllowedUploadMime,
@@ -104,44 +104,38 @@ function safeJson<T>(raw: string, fallback: T): T {
   }
 }
 
-export function hydrateProducts(rows: ProductRow[]) {
+export async function hydrateProducts(rows: ProductRow[]) {
   if (rows.length === 0) return [];
-  const db = getDb();
   const ids = rows.map((r) => r.id);
   const placeholders = ids.map(() => '?').join(',');
 
-  const imageRows = db
-    .prepare(
-      `SELECT id, product_id, color_id, image_url, alt_text, display_order, is_primary
-       FROM product_images
-       WHERE product_id IN (${placeholders})
-       ORDER BY is_primary DESC, display_order ASC, id ASC`
-    )
-    .all(...ids) as unknown as ProductImageRow[];
+  const imageRows = await dbAll<ProductImageRow>(
+    `SELECT id, product_id, color_id, image_url, alt_text, display_order, is_primary
+     FROM product_images
+     WHERE product_id IN (${placeholders})
+     ORDER BY is_primary DESC, display_order ASC, id ASC`,
+    ids
+  );
 
-  const colorRows = db
-    .prepare(
-      `SELECT id, product_id, name, hex, display_order, is_active
-       FROM product_colors
-       WHERE product_id IN (${placeholders})
-       ORDER BY display_order ASC, id ASC`
-    )
-    .all(...ids) as unknown as ProductColorRow[];
+  const colorRows = await dbAll<ProductColorRow>(
+    `SELECT id, product_id, name, hex, display_order, is_active
+     FROM product_colors
+     WHERE product_id IN (${placeholders})
+     ORDER BY display_order ASC, id ASC`,
+    ids
+  );
 
-  const variantRows = db
-    .prepare(
-      `SELECT pv.id, pv.product_id, pv.color_id, pv.size_id, ps.name as size_name,
-              pv.sku, pv.regular_price, pv.sale_price, pv.stock_quantity, pv.is_active
-       FROM product_variants pv
-       JOIN product_sizes ps ON ps.id = pv.size_id
-       WHERE pv.product_id IN (${placeholders})
-       ORDER BY ps.display_order ASC, pv.id ASC`
-    )
-    .all(...ids) as unknown as ProductVariantRow[];
+  const variantRows = await dbAll<ProductVariantRow>(
+    `SELECT pv.id, pv.product_id, pv.color_id, pv.size_id, ps.name as size_name,
+            pv.sku, pv.regular_price, pv.sale_price, pv.stock_quantity, pv.is_active
+     FROM product_variants pv
+     JOIN product_sizes ps ON ps.id = pv.size_id
+     WHERE pv.product_id IN (${placeholders})
+     ORDER BY ps.display_order ASC, pv.id ASC`,
+    ids
+  );
 
-  const allCats = db
-    .prepare('SELECT id, name, slug FROM categories')
-    .all() as unknown as CategoryLookupRow[];
+  const allCats = await dbAll<CategoryLookupRow>('SELECT id, name, slug FROM categories');
   const catById = new Map(allCats.map((c) => [c.id, c]));
 
   const imagesByProd = new Map<number, ProductImageRow[]>();
@@ -165,7 +159,8 @@ export function hydrateProducts(rows: ProductRow[]) {
     variantsByProd.set(v.product_id, list);
   }
 
-  return rows.map((row) => {
+  return Promise.all(
+    rows.map(async (row) => {
     const prodImgs = imagesByProd.get(row.id) || [];
     const prodColors = colorsByProd.get(row.id) || [];
     const prodVariants = variantsByProd.get(row.id) || [];
@@ -303,10 +298,11 @@ export function hydrateProducts(rows: ProductRow[]) {
         row.specifications_json || '[]',
         []
       ),
-      review_summary: getReviewSummaryForProduct(row.id),
+      review_summary: await getReviewSummaryForProduct(row.id),
       created_at: row.created_at,
     };
-  });
+  })
+  );
 }
 
 function serializeCollection(row: CollectionRow, productCount?: number) {
@@ -329,34 +325,31 @@ function serializeCollection(row: CollectionRow, productCount?: number) {
 
 // ---------------- PUBLIC ROUTES ----------------
 
-publicCollectionRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT c.*, (
-         SELECT COUNT(*) FROM collection_products cp
-         JOIN products p ON p.id = cp.product_id
-         WHERE cp.collection_id = c.id AND p.is_active = 1
-       ) as product_count
-       FROM collections c
-       WHERE c.is_active = 1
-       ORDER BY c.display_order ASC, c.id ASC`
-    )
-    .all() as unknown as (CollectionRow & { product_count: number })[];
+publicCollectionRouter.get('/', async (_req, res) => {
+  const rows = await dbAll<CollectionRow & { product_count: number }>(
+    `SELECT c.*, (
+       SELECT COUNT(*) FROM collection_products cp
+       JOIN products p ON p.id = cp.product_id
+       WHERE cp.collection_id = c.id AND p.is_active = 1
+     ) as product_count
+     FROM collections c
+     WHERE c.is_active = 1
+     ORDER BY c.display_order ASC, c.id ASC`
+  );
 
   res.json({
     success: true,
-    data: rows.map((r) => serializeCollection(r, r.product_count)),
+    data: rows.map((r) => serializeCollection(r, Number(r.product_count))),
   });
 });
 
-publicCollectionRouter.get('/:slug', (req, res) => {
+publicCollectionRouter.get('/:slug', async (req, res) => {
   const slug = req.params.slug;
-  const db = getDb();
 
-  const collection = db
-    .prepare('SELECT * FROM collections WHERE slug = ? AND is_active = 1')
-    .get(slug) as unknown as CollectionRow | undefined;
+  const collection = await dbGet<CollectionRow>(
+    'SELECT * FROM collections WHERE slug = ? AND is_active = 1',
+    [slug]
+  );
 
   if (!collection) {
     res.status(404).json({ success: false, error: 'Collection not found.' });
@@ -364,17 +357,16 @@ publicCollectionRouter.get('/:slug', (req, res) => {
   }
 
   // Fetch all active products in this collection to compute accurate facets & filter
-  const allCollectionProducts = db
-    .prepare(
-      `SELECT p.*
-       FROM products p
-       JOIN collection_products cp ON cp.product_id = p.id
-       WHERE cp.collection_id = ? AND p.is_active = 1
-       ORDER BY cp.display_order ASC, p.id ASC`
-    )
-    .all(collection.id) as unknown as ProductRow[];
+  const allCollectionProducts = await dbAll<ProductRow>(
+    `SELECT p.*
+     FROM products p
+     JOIN collection_products cp ON cp.product_id = p.id
+     WHERE cp.collection_id = ? AND p.is_active = 1
+     ORDER BY cp.display_order ASC, p.id ASC`,
+    [collection.id]
+  );
 
-  const hydratedAll = hydrateProducts(allCollectionProducts);
+  const hydratedAll = await hydrateProducts(allCollectionProducts);
 
   // Build facets from actual DB products in this collection
   const primaryCategoriesMap = new Map<string, { name: string; slug: string }>();
@@ -566,21 +558,18 @@ const upload = multer({
 
 adminCollectionRouter.use(requireAdmin);
 
-adminCollectionRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT c.*, (
-         SELECT COUNT(*) FROM collection_products cp WHERE cp.collection_id = c.id
-       ) as product_count
-       FROM collections c
-       ORDER BY c.display_order ASC, c.id ASC`
-    )
-    .all() as unknown as (CollectionRow & { product_count: number })[];
+adminCollectionRouter.get('/', async (_req, res) => {
+  const rows = await dbAll<CollectionRow & { product_count: number }>(
+    `SELECT c.*, (
+       SELECT COUNT(*) FROM collection_products cp WHERE cp.collection_id = c.id
+     ) as product_count
+     FROM collections c
+     ORDER BY c.display_order ASC, c.id ASC`
+  );
 
-  const assignments = db
-    .prepare('SELECT collection_id, product_id FROM collection_products ORDER BY display_order ASC')
-    .all() as unknown as { collection_id: number; product_id: number }[];
+  const assignments = await dbAll<{ collection_id: number; product_id: number }>(
+    'SELECT collection_id, product_id FROM collection_products ORDER BY display_order ASC'
+  );
 
   const prodIdsByCol = new Map<number, number[]>();
   for (const a of assignments) {
@@ -592,13 +581,13 @@ adminCollectionRouter.get('/', (_req, res) => {
   res.json({
     success: true,
     data: rows.map((r) => ({
-      ...serializeCollection(r, r.product_count),
+      ...serializeCollection(r, Number(r.product_count)),
       product_ids: prodIdsByCol.get(r.id) || [],
     })),
   });
 });
 
-adminCollectionRouter.post('/', (req, res) => {
+adminCollectionRouter.post('/', async (req, res) => {
   const parsed = collectionSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -609,22 +598,19 @@ adminCollectionRouter.post('/', (req, res) => {
   }
 
   const d = parsed.data;
-  const db = getDb();
 
-  const dup = db.prepare('SELECT id FROM collections WHERE slug = ?').get(d.slug);
+  const dup = await dbGet<{ id: number }>('SELECT id FROM collections WHERE slug = ?', [d.slug]);
   if (dup) {
     res.status(400).json({ success: false, error: 'A collection with this slug already exists.' });
     return;
   }
 
-  const result = db
-    .prepare(
-      `INSERT INTO collections (
-        name, slug, description, desktop_banner, mobile_banner,
-        seo_title, seo_description, display_order, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
+  const result = await dbRun(
+    `INSERT INTO collections (
+      name, slug, description, desktop_banner, mobile_banner,
+      seo_title, seo_description, display_order, is_active
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
       d.name,
       d.slug,
       d.description,
@@ -633,17 +619,22 @@ adminCollectionRouter.post('/', (req, res) => {
       d.seo_title,
       d.seo_description,
       d.display_order,
-      d.is_active ? 1 : 0
-    );
+      d.is_active ? 1 : 0,
+    ]
+  );
 
-  const created = db
-    .prepare('SELECT * FROM collections WHERE id = ?')
-    .get(Number(result.lastInsertRowid)) as unknown as CollectionRow;
+  const created = await dbGet<CollectionRow>('SELECT * FROM collections WHERE id = ?', [
+    Number(result.lastInsertRowid),
+  ]);
+  if (!created) {
+    res.status(500).json({ success: false, error: 'Failed to load created collection.' });
+    return;
+  }
 
   res.status(201).json({ success: true, data: serializeCollection(created, 0) });
 });
 
-adminCollectionRouter.put('/:id', (req, res) => {
+adminCollectionRouter.put('/:id', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ success: false, error: 'Invalid collection ID.' });
@@ -660,64 +651,72 @@ adminCollectionRouter.put('/:id', (req, res) => {
   }
 
   const d = parsed.data;
-  const db = getDb();
-  const existing = db.prepare('SELECT id FROM collections WHERE id = ?').get(id);
+  const existing = await dbGet<{ id: number }>('SELECT id FROM collections WHERE id = ?', [id]);
   if (!existing) {
     res.status(404).json({ success: false, error: 'Collection not found.' });
     return;
   }
 
-  const dup = db
-    .prepare('SELECT id FROM collections WHERE slug = ? AND id != ?')
-    .get(d.slug, id);
+  const dup = await dbGet<{ id: number }>('SELECT id FROM collections WHERE slug = ? AND id != ?', [
+    d.slug,
+    id,
+  ]);
   if (dup) {
     res.status(400).json({ success: false, error: 'Another collection already uses this slug.' });
     return;
   }
 
-  db.prepare(
+  await dbRun(
     `UPDATE collections SET
       name = ?, slug = ?, description = ?, desktop_banner = ?, mobile_banner = ?,
       seo_title = ?, seo_description = ?, display_order = ?, is_active = ?,
       updated_at = datetime('now')
-     WHERE id = ?`
-  ).run(
-    d.name,
-    d.slug,
-    d.description,
-    d.desktop_banner,
-    d.mobile_banner,
-    d.seo_title,
-    d.seo_description,
-    d.display_order,
-    d.is_active ? 1 : 0,
-    id
+     WHERE id = ?`,
+    [
+      d.name,
+      d.slug,
+      d.description,
+      d.desktop_banner,
+      d.mobile_banner,
+      d.seo_title,
+      d.seo_description,
+      d.display_order,
+      d.is_active ? 1 : 0,
+      id,
+    ]
   );
 
-  const updated = db.prepare('SELECT * FROM collections WHERE id = ?').get(id) as unknown as CollectionRow;
+  const updated = await dbGet<CollectionRow>('SELECT * FROM collections WHERE id = ?', [id]);
+  if (!updated) {
+    res.status(404).json({ success: false, error: 'Collection not found.' });
+    return;
+  }
   res.json({ success: true, data: serializeCollection(updated) });
 });
 
-adminCollectionRouter.patch('/:id/status', (req, res) => {
+adminCollectionRouter.patch('/:id/status', async (req, res) => {
   const id = Number(req.params.id);
   const isActive = Boolean(req.body?.is_active);
-  const db = getDb();
-  const existing = db.prepare('SELECT id FROM collections WHERE id = ?').get(id);
+  const existing = await dbGet<{ id: number }>('SELECT id FROM collections WHERE id = ?', [id]);
   if (!existing) {
     res.status(404).json({ success: false, error: 'Collection not found.' });
     return;
   }
 
-  db.prepare(`UPDATE collections SET is_active = ?, updated_at = datetime('now') WHERE id = ?`).run(
+  await dbRun(`UPDATE collections SET is_active = ?, updated_at = datetime('now') WHERE id = ?`, [
     isActive ? 1 : 0,
-    id
-  );
+    id,
+  ]);
 
-  const updated = db.prepare('SELECT * FROM collections WHERE id = ?').get(id) as unknown as CollectionRow;
+  const updated = await dbGet<CollectionRow>('SELECT * FROM collections WHERE id = ?', [id]);
+  if (!updated) {
+    res.status(404).json({ success: false, error: 'Collection not found.' });
+    return;
+  }
   res.json({ success: true, data: serializeCollection(updated) });
 });
 
-adminCollectionRouter.put('/:id/products', (req, res) => {
+adminCollectionRouter.put('/:id/products', async (req, res) => {
   const id = Number(req.params.id);
   const productIds = z.array(z.number().int().positive()).safeParse(req.body?.productIds);
   if (!productIds.success) {
@@ -725,34 +724,27 @@ adminCollectionRouter.put('/:id/products', (req, res) => {
     return;
   }
 
-  const db = getDb();
-  db.exec('BEGIN;');
-  try {
-    db.prepare('DELETE FROM collection_products WHERE collection_id = ?').run(id);
-    const ins = db.prepare(
-      'INSERT INTO collection_products (collection_id, product_id, display_order) VALUES (?, ?, ?)'
-    );
-    productIds.data.forEach((pid, idx) => {
-      ins.run(id, pid, idx);
-    });
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+  await dbTransaction(async () => {
+    await dbRun('DELETE FROM collection_products WHERE collection_id = ?', [id]);
+    for (let idx = 0; idx < productIds.data.length; idx += 1) {
+      await dbRun(
+        'INSERT INTO collection_products (collection_id, product_id, display_order) VALUES (?, ?, ?)',
+        [id, productIds.data[idx], idx]
+      );
+    }
+  });
 
   res.json({ success: true, data: { collection_id: id, product_ids: productIds.data } });
 });
 
-adminCollectionRouter.delete('/:id', (req, res) => {
+adminCollectionRouter.delete('/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const db = getDb();
-  const existing = db.prepare('SELECT id FROM collections WHERE id = ?').get(id);
+  const existing = await dbGet<{ id: number }>('SELECT id FROM collections WHERE id = ?', [id]);
   if (!existing) {
     res.status(404).json({ success: false, error: 'Collection not found.' });
     return;
   }
-  db.prepare('DELETE FROM collections WHERE id = ?').run(id);
+  await dbRun('DELETE FROM collections WHERE id = ?', [id]);
   res.json({ success: true, data: { id } });
 });
 

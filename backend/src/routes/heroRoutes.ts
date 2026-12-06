@@ -2,7 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer';
 import { z } from 'zod';
 import { env } from '../config/env.js';
-import { getDb } from '../db/database.js';
+import { dbAll, dbGet, dbRun, dbTransaction } from '../db/adapter.js';
 import { requireAdmin } from '../middleware/auth.js';
 import {
   deleteManagedUploadIfUnused,
@@ -156,35 +156,31 @@ const upload = multer({
   },
 });
 
-function isImageReferenced(imageUrl: string, excludeSlideId?: number): boolean {
-  const db = getDb();
+async function isImageReferenced(imageUrl: string, excludeSlideId?: number): Promise<boolean> {
   const row = excludeSlideId
-    ? (db
-        .prepare(
-          'SELECT COUNT(*) as cnt FROM hero_slides WHERE (desktop_image = ? OR mobile_image = ?) AND id != ?'
-        )
-        .get(imageUrl, imageUrl, excludeSlideId) as { cnt: number })
-    : (db
-        .prepare('SELECT COUNT(*) as cnt FROM hero_slides WHERE desktop_image = ? OR mobile_image = ?')
-        .get(imageUrl, imageUrl) as { cnt: number });
-  return row.cnt > 0;
+    ? await dbGet<{ cnt: number }>(
+        'SELECT COUNT(*) as cnt FROM hero_slides WHERE (desktop_image = ? OR mobile_image = ?) AND id != ?',
+        [imageUrl, imageUrl, excludeSlideId]
+      )
+    : await dbGet<{ cnt: number }>(
+        'SELECT COUNT(*) as cnt FROM hero_slides WHERE desktop_image = ? OR mobile_image = ?',
+        [imageUrl, imageUrl]
+      );
+  return Number(row?.cnt ?? 0) > 0;
 }
 
 // ---------------- PUBLIC ROUTES ----------------
 
-publicHeroRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT id, title, subtitle, description, desktop_image, mobile_image, image_alt,
-              button_text, button_url, secondary_button_text, secondary_button_url,
-              text_alignment, text_position, text_color, overlay_opacity, image_position,
-              display_order
-       FROM hero_slides
-       WHERE is_active = 1
-       ORDER BY display_order ASC, id ASC`
-    )
-    .all() as unknown as HeroSlideRow[];
+publicHeroRouter.get('/', async (_req, res) => {
+  const rows = await dbAll<HeroSlideRow>(
+    `SELECT id, title, subtitle, description, desktop_image, mobile_image, image_alt,
+            button_text, button_url, secondary_button_text, secondary_button_url,
+            text_alignment, text_position, text_color, overlay_opacity, image_position,
+            display_order
+     FROM hero_slides
+     WHERE is_active = 1
+     ORDER BY display_order ASC, id ASC`
+  );
 
   res.json({
     success: true,
@@ -196,11 +192,10 @@ publicHeroRouter.get('/', (_req, res) => {
 
 adminHeroRouter.use(requireAdmin);
 
-adminHeroRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare('SELECT * FROM hero_slides ORDER BY display_order ASC, id ASC')
-    .all() as unknown as HeroSlideRow[];
+adminHeroRouter.get('/', async (_req, res) => {
+  const rows = await dbAll<HeroSlideRow>(
+    'SELECT * FROM hero_slides ORDER BY display_order ASC, id ASC'
+  );
 
   res.json({
     success: true,
@@ -208,17 +203,14 @@ adminHeroRouter.get('/', (_req, res) => {
   });
 });
 
-adminHeroRouter.get('/:id', (req, res) => {
+adminHeroRouter.get('/:id', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ success: false, error: 'Invalid slide ID.' });
     return;
   }
 
-  const db = getDb();
-  const row = db.prepare('SELECT * FROM hero_slides WHERE id = ?').get(id) as unknown as
-    | HeroSlideRow
-    | undefined;
+  const row = await dbGet<HeroSlideRow>('SELECT * FROM hero_slides WHERE id = ?', [id]);
 
   if (!row) {
     res.status(404).json({ success: false, error: 'Hero slide not found.' });
@@ -231,7 +223,7 @@ adminHeroRouter.get('/:id', (req, res) => {
   });
 });
 
-adminHeroRouter.post('/', (req, res) => {
+adminHeroRouter.post('/', async (req, res) => {
   const parsed = heroSlideSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -243,26 +235,23 @@ adminHeroRouter.post('/', (req, res) => {
   }
 
   const data = parsed.data;
-  const db = getDb();
 
   let order = data.display_order;
   if (req.body.display_order === undefined) {
-    const maxRow = db
-      .prepare('SELECT COALESCE(MAX(display_order), -1) as max_order FROM hero_slides')
-      .get() as { max_order: number };
-    order = maxRow.max_order + 1;
+    const maxRow = await dbGet<{ max_order: number }>(
+      'SELECT COALESCE(MAX(display_order), -1) as max_order FROM hero_slides'
+    );
+    order = Number(maxRow?.max_order ?? -1) + 1;
   }
 
-  const result = db
-    .prepare(
-      `INSERT INTO hero_slides (
-        title, subtitle, description, desktop_image, mobile_image, image_alt,
-        button_text, button_url, secondary_button_text, secondary_button_url,
-        text_alignment, text_position, text_color, overlay_opacity, image_position,
-        display_order, is_active, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`
-    )
-    .run(
+  const result = await dbRun(
+    `INSERT INTO hero_slides (
+      title, subtitle, description, desktop_image, mobile_image, image_alt,
+      button_text, button_url, secondary_button_text, secondary_button_url,
+      text_alignment, text_position, text_color, overlay_opacity, image_position,
+      display_order, is_active, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
+    [
       data.title,
       data.subtitle,
       data.description,
@@ -279,12 +268,17 @@ adminHeroRouter.post('/', (req, res) => {
       data.overlay_opacity,
       data.image_position,
       order,
-      data.is_active ? 1 : 0
-    );
+      data.is_active ? 1 : 0,
+    ]
+  );
 
-  const created = db
-    .prepare('SELECT * FROM hero_slides WHERE id = ?')
-    .get(Number(result.lastInsertRowid)) as unknown as HeroSlideRow;
+  const created = await dbGet<HeroSlideRow>('SELECT * FROM hero_slides WHERE id = ?', [
+    Number(result.lastInsertRowid),
+  ]);
+  if (!created) {
+    res.status(500).json({ success: false, error: 'Failed to load created slide.' });
+    return;
+  }
 
   res.status(201).json({
     success: true,
@@ -292,7 +286,7 @@ adminHeroRouter.post('/', (req, res) => {
   });
 });
 
-adminHeroRouter.patch('/reorder', (req, res) => {
+adminHeroRouter.patch('/reorder', async (req, res) => {
   const parsed = reorderSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -303,25 +297,18 @@ adminHeroRouter.patch('/reorder', (req, res) => {
   }
 
   const { orderedIds } = parsed.data;
-  const db = getDb();
-  const updateStmt = db.prepare(
-    `UPDATE hero_slides SET display_order = ?, updated_at = datetime('now') WHERE id = ?`
+  await dbTransaction(async () => {
+    for (let index = 0; index < orderedIds.length; index += 1) {
+      await dbRun(`UPDATE hero_slides SET display_order = ?, updated_at = datetime('now') WHERE id = ?`, [
+        index,
+        orderedIds[index],
+      ]);
+    }
+  });
+
+  const rows = await dbAll<HeroSlideRow>(
+    'SELECT * FROM hero_slides ORDER BY display_order ASC, id ASC'
   );
-
-  db.exec('BEGIN;');
-  try {
-    orderedIds.forEach((id, index) => {
-      updateStmt.run(index, id);
-    });
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
-
-  const rows = db
-    .prepare('SELECT * FROM hero_slides ORDER BY display_order ASC, id ASC')
-    .all() as unknown as HeroSlideRow[];
 
   res.json({
     success: true,
@@ -329,17 +316,14 @@ adminHeroRouter.patch('/reorder', (req, res) => {
   });
 });
 
-adminHeroRouter.put('/:id', (req, res) => {
+adminHeroRouter.put('/:id', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ success: false, error: 'Invalid slide ID.' });
     return;
   }
 
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM hero_slides WHERE id = ?').get(id) as unknown as
-    | HeroSlideRow
-    | undefined;
+  const existing = await dbGet<HeroSlideRow>('SELECT * FROM hero_slides WHERE id = ?', [id]);
 
   if (!existing) {
     res.status(404).json({ success: false, error: 'Hero slide not found.' });
@@ -358,7 +342,7 @@ adminHeroRouter.put('/:id', (req, res) => {
 
   const data = parsed.data;
 
-  db.prepare(
+  await dbRun(
     `UPDATE hero_slides SET
       title = ?,
       subtitle = ?,
@@ -378,49 +362,54 @@ adminHeroRouter.put('/:id', (req, res) => {
       display_order = ?,
       is_active = ?,
       updated_at = datetime('now')
-     WHERE id = ?`
-  ).run(
-    data.title,
-    data.subtitle,
-    data.description,
-    data.desktop_image,
-    data.mobile_image,
-    data.image_alt,
-    data.button_text,
-    data.button_url,
-    data.secondary_button_text,
-    data.secondary_button_url,
-    data.text_alignment,
-    data.text_position,
-    data.text_color,
-    data.overlay_opacity,
-    data.image_position,
-    data.display_order,
-    data.is_active ? 1 : 0,
-    id
+     WHERE id = ?`,
+    [
+      data.title,
+      data.subtitle,
+      data.description,
+      data.desktop_image,
+      data.mobile_image,
+      data.image_alt,
+      data.button_text,
+      data.button_url,
+      data.secondary_button_text,
+      data.secondary_button_url,
+      data.text_alignment,
+      data.text_position,
+      data.text_color,
+      data.overlay_opacity,
+      data.image_position,
+      data.display_order,
+      data.is_active ? 1 : 0,
+      id,
+    ]
   );
 
   if (existing.desktop_image !== data.desktop_image) {
     deleteManagedUploadIfUnused(
       existing.desktop_image,
-      isImageReferenced(existing.desktop_image)
+      await isImageReferenced(existing.desktop_image)
     );
   }
   if (existing.mobile_image !== data.mobile_image) {
     deleteManagedUploadIfUnused(
       existing.mobile_image,
-      isImageReferenced(existing.mobile_image)
+      await isImageReferenced(existing.mobile_image)
     );
   }
 
-  const updated = db.prepare('SELECT * FROM hero_slides WHERE id = ?').get(id) as unknown as HeroSlideRow;
+  const updated = await dbGet<HeroSlideRow>('SELECT * FROM hero_slides WHERE id = ?', [id]);
+  if (!updated) {
+    res.status(404).json({ success: false, error: 'Hero slide not found.' });
+    return;
+  }
   res.json({
     success: true,
     data: serializeSlide(updated),
   });
 });
 
-adminHeroRouter.patch('/:id/status', (req, res) => {
+adminHeroRouter.patch('/:id/status', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ success: false, error: 'Invalid slide ID.' });
@@ -436,50 +425,51 @@ adminHeroRouter.patch('/:id/status', (req, res) => {
     return;
   }
 
-  const db = getDb();
-  const existing = db.prepare('SELECT id FROM hero_slides WHERE id = ?').get(id);
+  const existing = await dbGet<{ id: number }>('SELECT id FROM hero_slides WHERE id = ?', [id]);
   if (!existing) {
     res.status(404).json({ success: false, error: 'Hero slide not found.' });
     return;
   }
 
-  db.prepare(
-    `UPDATE hero_slides SET is_active = ?, updated_at = datetime('now') WHERE id = ?`
-  ).run(parsed.data.is_active ? 1 : 0, id);
+  await dbRun(`UPDATE hero_slides SET is_active = ?, updated_at = datetime('now') WHERE id = ?`, [
+    parsed.data.is_active ? 1 : 0,
+    id,
+  ]);
 
-  const updated = db.prepare('SELECT * FROM hero_slides WHERE id = ?').get(id) as unknown as HeroSlideRow;
+  const updated = await dbGet<HeroSlideRow>('SELECT * FROM hero_slides WHERE id = ?', [id]);
+  if (!updated) {
+    res.status(404).json({ success: false, error: 'Hero slide not found.' });
+    return;
+  }
   res.json({
     success: true,
     data: serializeSlide(updated),
   });
 });
 
-adminHeroRouter.delete('/:id', (req, res) => {
+adminHeroRouter.delete('/:id', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ success: false, error: 'Invalid slide ID.' });
     return;
   }
 
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM hero_slides WHERE id = ?').get(id) as unknown as
-    | HeroSlideRow
-    | undefined;
+  const existing = await dbGet<HeroSlideRow>('SELECT * FROM hero_slides WHERE id = ?', [id]);
 
   if (!existing) {
     res.status(404).json({ success: false, error: 'Hero slide not found.' });
     return;
   }
 
-  db.prepare('DELETE FROM hero_slides WHERE id = ?').run(id);
+  await dbRun('DELETE FROM hero_slides WHERE id = ?', [id]);
 
   deleteManagedUploadIfUnused(
     existing.desktop_image,
-    isImageReferenced(existing.desktop_image)
+    await isImageReferenced(existing.desktop_image)
   );
   deleteManagedUploadIfUnused(
     existing.mobile_image,
-    isImageReferenced(existing.mobile_image)
+    await isImageReferenced(existing.mobile_image)
   );
 
   res.json({

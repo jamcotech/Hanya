@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb } from '../db/database.js';
+import { dbAll, dbGet, dbRun } from '../db/adapter.js';
 import { requireAdmin } from '../middleware/auth.js';
 
 export const publicCategoryRouter = Router();
@@ -16,13 +16,10 @@ interface CategoryRow {
   created_at: string;
 }
 
-publicCategoryRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      'SELECT * FROM categories WHERE is_active = 1 ORDER BY parent_id ASC, display_order ASC, id ASC'
-    )
-    .all() as unknown as CategoryRow[];
+publicCategoryRouter.get('/', async (_req, res) => {
+  const rows = await dbAll<CategoryRow>(
+    'SELECT * FROM categories WHERE is_active = 1 ORDER BY parent_id ASC, display_order ASC, id ASC'
+  );
 
   const parents = rows
     .filter((r) => r.parent_id === null)
@@ -45,11 +42,10 @@ publicCategoryRouter.get('/', (_req, res) => {
   res.json({ success: true, data: parents });
 });
 
-publicCategoryRouter.get('/sizes', (_req, res) => {
-  const db = getDb();
-  const sizes = db
-    .prepare('SELECT id, name, display_order FROM product_sizes WHERE is_active = 1 ORDER BY display_order ASC, id ASC')
-    .all();
+publicCategoryRouter.get('/sizes', async (_req, res) => {
+  const sizes = await dbAll(
+    'SELECT id, name, display_order FROM product_sizes WHERE is_active = 1 ORDER BY display_order ASC, id ASC'
+  );
   res.json({ success: true, data: sizes });
 });
 
@@ -70,39 +66,40 @@ const categorySchema = z.object({
 
 adminCategoryRouter.use(requireAdmin);
 
-adminCategoryRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare('SELECT * FROM categories ORDER BY COALESCE(parent_id, 0) ASC, display_order ASC, id ASC')
-    .all() as unknown as CategoryRow[];
+adminCategoryRouter.get('/', async (_req, res) => {
+  const rows = await dbAll<CategoryRow>(
+    'SELECT * FROM categories ORDER BY COALESCE(parent_id, 0) ASC, display_order ASC, id ASC'
+  );
   res.json({
     success: true,
     data: rows.map((r) => ({ ...r, is_active: Boolean(r.is_active) })),
   });
 });
 
-adminCategoryRouter.post('/', (req, res) => {
+adminCategoryRouter.post('/', async (req, res) => {
   const parsed = categorySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ success: false, error: parsed.error.issues[0]?.message || 'Invalid category.' });
     return;
   }
   const d = parsed.data;
-  const db = getDb();
   try {
-    const resDb = db
-      .prepare(
-        'INSERT INTO categories (name, slug, parent_id, display_order, is_active) VALUES (?, ?, ?, ?, ?)'
-      )
-      .run(d.name, d.slug, d.parent_id, d.display_order, d.is_active ? 1 : 0);
-    const created = db.prepare('SELECT * FROM categories WHERE id = ?').get(Number(resDb.lastInsertRowid)) as unknown as CategoryRow;
+    const resDb = await dbRun(
+      'INSERT INTO categories (name, slug, parent_id, display_order, is_active) VALUES (?, ?, ?, ?, ?)',
+      [d.name, d.slug, d.parent_id, d.display_order, d.is_active ? 1 : 0]
+    );
+    const created = await dbGet<CategoryRow>('SELECT * FROM categories WHERE id = ?', [Number(resDb.lastInsertRowid)]);
+    if (!created) {
+      res.status(500).json({ success: false, error: 'Failed to load created category.' });
+      return;
+    }
     res.status(201).json({ success: true, data: { ...created, is_active: Boolean(created.is_active) } });
   } catch (err) {
     res.status(400).json({ success: false, error: err instanceof Error ? err.message : 'Failed to create category.' });
   }
 });
 
-adminCategoryRouter.put('/:id', (req, res) => {
+adminCategoryRouter.put('/:id', async (req, res) => {
   const id = Number(req.params.id);
   const parsed = categorySchema.safeParse(req.body);
   if (!parsed.success) {
@@ -110,38 +107,42 @@ adminCategoryRouter.put('/:id', (req, res) => {
     return;
   }
   const d = parsed.data;
-  const db = getDb();
-  db.prepare(
-    'UPDATE categories SET name = ?, slug = ?, parent_id = ?, display_order = ?, is_active = ? WHERE id = ?'
-  ).run(d.name, d.slug, d.parent_id, d.display_order, d.is_active ? 1 : 0, id);
-  const updated = db.prepare('SELECT * FROM categories WHERE id = ?').get(id) as unknown as CategoryRow;
+  await dbRun(
+    'UPDATE categories SET name = ?, slug = ?, parent_id = ?, display_order = ?, is_active = ? WHERE id = ?',
+    [d.name, d.slug, d.parent_id, d.display_order, d.is_active ? 1 : 0, id]
+  );
+  const updated = await dbGet<CategoryRow>('SELECT * FROM categories WHERE id = ?', [id]);
+  if (!updated) {
+    res.status(404).json({ success: false, error: 'Category not found.' });
+    return;
+  }
   res.json({ success: true, data: { ...updated, is_active: Boolean(updated.is_active) } });
 });
 
-adminCategoryRouter.delete('/:id', (req, res) => {
+adminCategoryRouter.delete('/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const db = getDb();
-  db.prepare('DELETE FROM categories WHERE id = ?').run(id);
+  await dbRun('DELETE FROM categories WHERE id = ?', [id]);
   res.json({ success: true, data: { id } });
 });
 
-adminCategoryRouter.get('/sizes', (_req, res) => {
-  const db = getDb();
-  const sizes = db.prepare('SELECT * FROM product_sizes ORDER BY display_order ASC, id ASC').all();
+adminCategoryRouter.get('/sizes', async (_req, res) => {
+  const sizes = await dbAll('SELECT * FROM product_sizes ORDER BY display_order ASC, id ASC');
   res.json({ success: true, data: sizes });
 });
 
-adminCategoryRouter.post('/sizes', (req, res) => {
+adminCategoryRouter.post('/sizes', async (req, res) => {
   const name = String(req.body?.name || '').trim();
   if (!name) {
     res.status(400).json({ success: false, error: 'Size name is required.' });
     return;
   }
-  const db = getDb();
-  const max = db.prepare('SELECT COALESCE(MAX(display_order), -1) as m FROM product_sizes').get() as { m: number };
+  const max = await dbGet<{ m: number }>('SELECT COALESCE(MAX(display_order), -1) as m FROM product_sizes');
   try {
-    const r = db.prepare('INSERT INTO product_sizes (name, display_order, is_active) VALUES (?, ?, 1)').run(name, max.m + 1);
-    const created = db.prepare('SELECT * FROM product_sizes WHERE id = ?').get(Number(r.lastInsertRowid));
+    const r = await dbRun('INSERT INTO product_sizes (name, display_order, is_active) VALUES (?, ?, 1)', [
+      name,
+      Number(max?.m ?? -1) + 1,
+    ]);
+    const created = await dbGet('SELECT * FROM product_sizes WHERE id = ?', [Number(r.lastInsertRowid)]);
     res.status(201).json({ success: true, data: created });
   } catch (err) {
     res.status(400).json({ success: false, error: err instanceof Error ? err.message : 'Size already exists.' });

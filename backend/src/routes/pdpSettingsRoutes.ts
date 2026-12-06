@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb } from '../db/database.js';
+import { dbGet, dbRun } from '../db/adapter.js';
 import { requireAdmin } from '../middleware/auth.js';
 
 export const publicPdpRouter = Router();
@@ -34,11 +34,8 @@ function safeAssurances(raw: string): AssuranceItem[] {
   }
 }
 
-publicPdpRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const row = db
-    .prepare('SELECT * FROM pdp_settings WHERE id = 1')
-    .get() as unknown as PdpSettingsRow | undefined;
+publicPdpRouter.get('/', async (_req, res) => {
+  const row = await dbGet<PdpSettingsRow>('SELECT * FROM pdp_settings WHERE id = 1');
 
   if (!row) {
     res.status(404).json({ success: false, error: 'PDP settings not initialized.' });
@@ -74,11 +71,8 @@ const updatePdpSchema = z.object({
 
 adminPdpRouter.use(requireAdmin);
 
-adminPdpRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const row = db
-    .prepare('SELECT * FROM pdp_settings WHERE id = 1')
-    .get() as unknown as PdpSettingsRow | undefined;
+adminPdpRouter.get('/', async (_req, res) => {
+  const row = await dbGet<PdpSettingsRow>('SELECT * FROM pdp_settings WHERE id = 1');
 
   if (!row) {
     res.status(404).json({ success: false, error: 'PDP settings not initialized.' });
@@ -97,7 +91,7 @@ adminPdpRouter.get('/', (_req, res) => {
   });
 });
 
-adminPdpRouter.put('/', (req, res) => {
+adminPdpRouter.put('/', async (req, res) => {
   const parsed = updatePdpSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -108,25 +102,18 @@ adminPdpRouter.put('/', (req, res) => {
   }
 
   const d = parsed.data;
-  const db = getDb();
-  db.prepare(
+  await dbRun(
     `UPDATE pdp_settings SET
       delivery_enabled = ?,
       delivery_text = ?,
       delivery_subtext = ?,
       assurances_json = ?,
       updated_at = datetime('now')
-     WHERE id = 1`
-  ).run(
-    d.delivery_enabled ? 1 : 0,
-    d.delivery_text,
-    d.delivery_subtext,
-    JSON.stringify(d.assurances)
+     WHERE id = 1`,
+    [d.delivery_enabled ? 1 : 0, d.delivery_text, d.delivery_subtext, JSON.stringify(d.assurances)]
   );
 
-  const updated = db
-    .prepare('SELECT * FROM pdp_settings WHERE id = 1')
-    .get() as unknown as PdpSettingsRow;
+  const updated = (await dbGet<PdpSettingsRow>('SELECT * FROM pdp_settings WHERE id = 1'))!;
 
   res.json({
     success: true,

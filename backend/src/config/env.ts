@@ -15,6 +15,9 @@ function resolveFromBackend(p: string): string {
 export const env = {
   port: Number(process.env.PORT || 4000),
   nodeEnv: process.env.NODE_ENV || 'development',
+  isVercel: Boolean(process.env.VERCEL),
+  databaseUrl: process.env.DATABASE_URL || '',
+  blobReadWriteToken: process.env.BLOB_READ_WRITE_TOKEN || '',
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5173',
   databasePath: resolveFromBackend(process.env.DATABASE_PATH || '../storage/database/hero_store.db'),
   uploadDir: resolveFromBackend(process.env.UPLOAD_DIR || '../storage/uploads'),

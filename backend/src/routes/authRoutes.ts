@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb } from '../db/database.js';
+import { dbGet } from '../db/adapter.js';
 import {
   type AuthenticatedRequest,
   requireAdmin,
@@ -34,10 +34,10 @@ router.post('/login', async (req, res) => {
   }
 
   const { email, password } = parsed.data;
-  const db = getDb();
-  const admin = db
-    .prepare('SELECT id, email, password_hash, name, role FROM admins WHERE lower(email) = lower(?)')
-    .get(email) as AdminRow | undefined;
+  const admin = await dbGet<AdminRow>(
+    'SELECT id, email, password_hash, name, role FROM admins WHERE lower(email) = lower(?)',
+    [email]
+  );
 
   if (!admin) {
     res.status(401).json({

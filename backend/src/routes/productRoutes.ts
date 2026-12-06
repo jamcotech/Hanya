@@ -2,7 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer';
 import { z } from 'zod';
 import { env } from '../config/env.js';
-import { getDb } from '../db/database.js';
+import { dbAll, dbGet, dbRun, dbTransaction } from '../db/adapter.js';
 import { requireAdmin } from '../middleware/auth.js';
 import {
   isAllowedUploadMime,
@@ -16,15 +16,14 @@ export const adminProductRouter = Router();
 
 // ---------------- PUBLIC ROUTES ----------------
 
-publicProductRouter.get('/', (req, res) => {
+publicProductRouter.get('/', async (req, res) => {
   const q = String(req.query.q || '').trim().toLowerCase();
-  const db = getDb();
 
-  const rows = db
-    .prepare('SELECT * FROM products WHERE is_active = 1 ORDER BY id ASC')
-    .all() as unknown as Parameters<typeof hydrateProducts>[0];
+  const rows = await dbAll<Parameters<typeof hydrateProducts>[0][0]>(
+    'SELECT * FROM products WHERE is_active = 1 ORDER BY id ASC'
+  );
 
-  let items = hydrateProducts(rows);
+  let items = await hydrateProducts(rows);
   if (q) {
     items = items.filter(
       (p) =>
@@ -38,16 +37,15 @@ publicProductRouter.get('/', (req, res) => {
   res.json({ success: true, data: items });
 });
 
-publicProductRouter.get('/recommendations', (req, res) => {
+publicProductRouter.get('/recommendations', async (req, res) => {
   const excludeSlug = String(req.query.excludeSlug || '').trim();
   const limit = Math.min(12, Math.max(2, Number(req.query.limit || 8)));
-  const db = getDb();
 
-  const rows = db
-    .prepare('SELECT * FROM products WHERE is_active = 1')
-    .all() as unknown as Parameters<typeof hydrateProducts>[0];
+  const rows = await dbAll<Parameters<typeof hydrateProducts>[0][0]>(
+    'SELECT * FROM products WHERE is_active = 1'
+  );
 
-  const hydrated = hydrateProducts(rows).filter(
+  const hydrated = (await hydrateProducts(rows)).filter(
     (p) => p.is_in_stock && p.slug !== excludeSlug
   );
 
@@ -86,28 +84,27 @@ publicProductRouter.get('/recommendations', (req, res) => {
   });
 });
 
-publicProductRouter.get('/:slug', (req, res) => {
+publicProductRouter.get('/:slug', async (req, res) => {
   const slug = req.params.slug;
-  const db = getDb();
 
-  const row = db
-    .prepare('SELECT * FROM products WHERE slug = ? AND is_active = 1')
-    .get(slug) as unknown as Parameters<typeof hydrateProducts>[0][0] | undefined;
+  const row = await dbGet<Parameters<typeof hydrateProducts>[0][0]>(
+    'SELECT * FROM products WHERE slug = ? AND is_active = 1',
+    [slug]
+  );
 
   if (!row) {
     res.status(404).json({ success: false, error: 'Product not found.' });
     return;
   }
 
-  const [product] = hydrateProducts([row]);
-  const collections = db
-    .prepare(
-      `SELECT c.id, c.name, c.slug
-       FROM collections c
-       JOIN collection_products cp ON cp.collection_id = c.id
-       WHERE cp.product_id = ? AND c.is_active = 1`
-    )
-    .all(row.id);
+  const [product] = await hydrateProducts([row]);
+  const collections = await dbAll(
+    `SELECT c.id, c.name, c.slug
+     FROM collections c
+     JOIN collection_products cp ON cp.collection_id = c.id
+     WHERE cp.product_id = ? AND c.is_active = 1`,
+    [row.id]
+  );
 
   res.json({
     success: true,
@@ -201,16 +198,15 @@ adminProductRouter.get('/import-report', (_req, res) => {
   res.json({ success: true, data: report });
 });
 
-adminProductRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare('SELECT * FROM products ORDER BY id ASC')
-    .all() as unknown as Parameters<typeof hydrateProducts>[0];
+adminProductRouter.get('/', async (_req, res) => {
+  const rows = await dbAll<Parameters<typeof hydrateProducts>[0][0]>(
+    'SELECT * FROM products ORDER BY id ASC'
+  );
 
-  const hydrated = hydrateProducts(rows);
-  const colLinks = db
-    .prepare('SELECT product_id, collection_id FROM collection_products')
-    .all() as unknown as { product_id: number; collection_id: number }[];
+  const hydrated = await hydrateProducts(rows);
+  const colLinks = await dbAll<{ product_id: number; collection_id: number }>(
+    'SELECT product_id, collection_id FROM collection_products'
+  );
 
   const colsByProd = new Map<number, number[]>();
   for (const link of colLinks) {
@@ -228,104 +224,109 @@ adminProductRouter.get('/', (_req, res) => {
   });
 });
 
-function syncProductRelations(
+async function syncProductRelations(
   productId: number,
   d: z.infer<typeof productSchema>
 ) {
-  const db = getDb();
-
-  db.prepare('DELETE FROM product_variants WHERE product_id = ?').run(productId);
-  db.prepare('DELETE FROM product_images WHERE product_id = ?').run(productId);
-  db.prepare('DELETE FROM product_colors WHERE product_id = ?').run(productId);
+  await dbRun('DELETE FROM product_variants WHERE product_id = ?', [productId]);
+  await dbRun('DELETE FROM product_images WHERE product_id = ?', [productId]);
+  await dbRun('DELETE FROM product_colors WHERE product_id = ?', [productId]);
 
   const colorIdByName = new Map<string, number>();
-  const insColor = db.prepare(
-    'INSERT INTO product_colors (product_id, name, hex, display_order, is_active) VALUES (?, ?, ?, ?, ?)'
-  );
-  const insImg = db.prepare(
-    `INSERT INTO product_images (product_id, color_id, image_url, alt_text, display_order, is_primary)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  );
 
-  d.colors.forEach((col, cIdx) => {
-    const cid = Number(
-      insColor.run(productId, col.name, col.hex, cIdx, col.is_active ? 1 : 0).lastInsertRowid
+  for (let cIdx = 0; cIdx < d.colors.length; cIdx += 1) {
+    const col = d.colors[cIdx];
+    const colorRes = await dbRun(
+      'INSERT INTO product_colors (product_id, name, hex, display_order, is_active) VALUES (?, ?, ?, ?, ?)',
+      [productId, col.name, col.hex, cIdx, col.is_active ? 1 : 0]
     );
+    const cid = Number(colorRes.lastInsertRowid);
     colorIdByName.set(col.name.toLowerCase(), cid);
 
     const hasPrimary = col.images.some((i) => i.is_primary);
-    col.images.forEach((img, idx) => {
-      insImg.run(
-        productId,
-        cid,
-        img.image_url,
-        img.alt_text || `${d.name} — ${col.name}`,
-        img.display_order ?? idx,
-        (hasPrimary ? img.is_primary : idx === 0) ? 1 : 0
+    for (let idx = 0; idx < col.images.length; idx += 1) {
+      const img = col.images[idx];
+      await dbRun(
+        `INSERT INTO product_images (product_id, color_id, image_url, alt_text, display_order, is_primary)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          productId,
+          cid,
+          img.image_url,
+          img.alt_text || `${d.name} — ${col.name}`,
+          img.display_order ?? idx,
+          (hasPrimary ? img.is_primary : idx === 0) ? 1 : 0,
+        ]
       );
-    });
-  });
+    }
+  }
 
   // Fallback top-level images if provided outside color galleries
   if (d.images.length > 0 && d.colors.every((c) => c.images.length === 0)) {
     const firstCid = Array.from(colorIdByName.values())[0] ?? null;
     const hasPrimary = d.images.some((i) => i.is_primary);
-    d.images.forEach((img, idx) => {
+    for (let idx = 0; idx < d.images.length; idx += 1) {
+      const img = d.images[idx];
       const targetCid = img.color_name
         ? colorIdByName.get(img.color_name.toLowerCase()) ?? firstCid
         : firstCid;
-      insImg.run(
-        productId,
-        targetCid,
-        img.image_url,
-        img.alt_text || d.name,
-        img.display_order ?? idx,
-        (hasPrimary ? img.is_primary : idx === 0) ? 1 : 0
+      await dbRun(
+        `INSERT INTO product_images (product_id, color_id, image_url, alt_text, display_order, is_primary)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          productId,
+          targetCid,
+          img.image_url,
+          img.alt_text || d.name,
+          img.display_order ?? idx,
+          (hasPrimary ? img.is_primary : idx === 0) ? 1 : 0,
+        ]
       );
-    });
+    }
   }
 
   // Insert normalized color x size variants
-  const sizeLookup = db.prepare('SELECT id FROM product_sizes WHERE lower(name) = lower(?)');
-  const insSize = db.prepare(
-    'INSERT INTO product_sizes (name, display_order, is_active) VALUES (?, 99, 1)'
-  );
-  const insVar = db.prepare(
-    `INSERT INTO product_variants (
-      product_id, color_id, size_id, sku, regular_price, sale_price, stock_quantity, is_active
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  );
-
   for (const v of d.variants) {
     const colorId = colorIdByName.get(v.color_name.toLowerCase());
     if (!colorId) continue;
-    let sizeRow = sizeLookup.get(v.size_name) as { id: number } | undefined;
+    let sizeRow = await dbGet<{ id: number }>(
+      'SELECT id FROM product_sizes WHERE lower(name) = lower(?)',
+      [v.size_name]
+    );
     if (!sizeRow) {
-      const sid = Number(insSize.run(v.size_name).lastInsertRowid);
-      sizeRow = { id: sid };
+      const sizeRes = await dbRun(
+        'INSERT INTO product_sizes (name, display_order, is_active) VALUES (?, 99, 1)',
+        [v.size_name]
+      );
+      sizeRow = { id: Number(sizeRes.lastInsertRowid) };
     }
-    insVar.run(
-      productId,
-      colorId,
-      sizeRow.id,
-      v.sku,
-      v.regular_price,
-      v.sale_price,
-      v.stock_quantity,
-      v.is_active ? 1 : 0
+    await dbRun(
+      `INSERT INTO product_variants (
+        product_id, color_id, size_id, sku, regular_price, sale_price, stock_quantity, is_active
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        productId,
+        colorId,
+        sizeRow.id,
+        v.sku,
+        v.regular_price,
+        v.sale_price,
+        v.stock_quantity,
+        v.is_active ? 1 : 0,
+      ]
     );
   }
 
-  db.prepare('DELETE FROM collection_products WHERE product_id = ?').run(productId);
-  const colStmt = db.prepare(
-    'INSERT OR IGNORE INTO collection_products (collection_id, product_id, display_order) VALUES (?, ?, 0)'
-  );
+  await dbRun('DELETE FROM collection_products WHERE product_id = ?', [productId]);
   for (const cid of d.collection_ids) {
-    colStmt.run(cid, productId);
+    await dbRun(
+      'INSERT OR IGNORE INTO collection_products (collection_id, product_id, display_order) VALUES (?, ?, 0)',
+      [cid, productId]
+    );
   }
 }
 
-adminProductRouter.post('/', (req, res) => {
+adminProductRouter.post('/', async (req, res) => {
   const parsed = productSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -336,66 +337,69 @@ adminProductRouter.post('/', (req, res) => {
   }
 
   const d = parsed.data;
-  const db = getDb();
 
-  db.exec('BEGIN;');
   try {
-    const result = db
-      .prepare(
+    const productId = await dbTransaction(async () => {
+      const result = await dbRun(
         `INSERT INTO products (
-        product_code, name, slug, subtitle, description, category, product_type,
-        primary_category_id, subcategory_id, price, compare_at_price,
-        colors_json, sizes_json, badges_json, is_new_arrival,
-        fabric, care_instructions, fit_notes, specifications_json,
-        stock_quantity, is_in_stock, is_featured, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      d.product_code,
-      d.name,
-      d.slug,
-      d.subtitle,
-      d.description,
-      d.category,
-      d.product_type,
-      d.primary_category_id,
-      d.subcategory_id,
-      d.price,
-      d.compare_at_price,
-      JSON.stringify(d.colors.map((c) => ({ name: c.name, hex: c.hex }))),
-      JSON.stringify(d.sizes),
-      JSON.stringify(d.badges),
-      d.is_new_arrival ? 1 : 0,
-      d.fabric,
-      d.care_instructions,
-      d.fit_notes,
-      JSON.stringify(d.specifications),
-      d.stock_quantity,
-      d.is_in_stock ? 1 : 0,
-      d.is_featured ? 1 : 0,
-      d.is_active ? 1 : 0
+          product_code, name, slug, subtitle, description, category, product_type,
+          primary_category_id, subcategory_id, price, compare_at_price,
+          colors_json, sizes_json, badges_json, is_new_arrival,
+          fabric, care_instructions, fit_notes, specifications_json,
+          stock_quantity, is_in_stock, is_featured, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          d.product_code,
+          d.name,
+          d.slug,
+          d.subtitle,
+          d.description,
+          d.category,
+          d.product_type,
+          d.primary_category_id,
+          d.subcategory_id,
+          d.price,
+          d.compare_at_price,
+          JSON.stringify(d.colors.map((c) => ({ name: c.name, hex: c.hex }))),
+          JSON.stringify(d.sizes),
+          JSON.stringify(d.badges),
+          d.is_new_arrival ? 1 : 0,
+          d.fabric,
+          d.care_instructions,
+          d.fit_notes,
+          JSON.stringify(d.specifications),
+          d.stock_quantity,
+          d.is_in_stock ? 1 : 0,
+          d.is_featured ? 1 : 0,
+          d.is_active ? 1 : 0,
+        ]
+      );
+
+      const newId = Number(result.lastInsertRowid);
+      await syncProductRelations(newId, d);
+      return newId;
+    });
+
+    const created = await dbGet<Parameters<typeof hydrateProducts>[0][0]>(
+      'SELECT * FROM products WHERE id = ?',
+      [productId]
     );
-
-    const productId = Number(result.lastInsertRowid);
-    syncProductRelations(productId, d);
-    db.exec('COMMIT;');
-
-    const created = db
-      .prepare('SELECT * FROM products WHERE id = ?')
-      .get(productId) as unknown as Parameters<typeof hydrateProducts>[0][0];
-    const [hydrated] = hydrateProducts([created]);
+    if (!created) {
+      res.status(500).json({ success: false, error: 'Failed to load created product.' });
+      return;
+    }
+    const [hydrated] = await hydrateProducts([created]);
     res.status(201).json({
       success: true,
       data: { ...hydrated, collection_ids: d.collection_ids },
     });
   } catch (err) {
-    db.exec('ROLLBACK;');
     const msg = err instanceof Error ? err.message : 'Failed to create product.';
     res.status(400).json({ success: false, error: msg });
   }
 });
 
-adminProductRouter.put('/:id', (req, res) => {
+adminProductRouter.put('/:id', async (req, res) => {
   const id = Number(req.params.id);
   const parsed = productSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -407,78 +411,81 @@ adminProductRouter.put('/:id', (req, res) => {
   }
 
   const d = parsed.data;
-  const db = getDb();
-  const existing = db.prepare('SELECT id FROM products WHERE id = ?').get(id);
+  const existing = await dbGet<{ id: number }>('SELECT id FROM products WHERE id = ?', [id]);
   if (!existing) {
     res.status(404).json({ success: false, error: 'Product not found.' });
     return;
   }
 
-  db.exec('BEGIN;');
   try {
-    db.prepare(
-      `UPDATE products SET
-        product_code = ?, name = ?, slug = ?, subtitle = ?, description = ?,
-        category = ?, product_type = ?, primary_category_id = ?, subcategory_id = ?,
-        price = ?, compare_at_price = ?, colors_json = ?, sizes_json = ?,
-        badges_json = ?, is_new_arrival = ?, fabric = ?, care_instructions = ?,
-        fit_notes = ?, specifications_json = ?, stock_quantity = ?,
-        is_in_stock = ?, is_featured = ?, is_active = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(
-      d.product_code,
-      d.name,
-      d.slug,
-      d.subtitle,
-      d.description,
-      d.category,
-      d.product_type,
-      d.primary_category_id,
-      d.subcategory_id,
-      d.price,
-      d.compare_at_price,
-      JSON.stringify(d.colors.map((c) => ({ name: c.name, hex: c.hex }))),
-      JSON.stringify(d.sizes),
-      JSON.stringify(d.badges),
-      d.is_new_arrival ? 1 : 0,
-      d.fabric,
-      d.care_instructions,
-      d.fit_notes,
-      JSON.stringify(d.specifications),
-      d.stock_quantity,
-      d.is_in_stock ? 1 : 0,
-      d.is_featured ? 1 : 0,
-      d.is_active ? 1 : 0,
-      id
+    await dbTransaction(async () => {
+      await dbRun(
+        `UPDATE products SET
+          product_code = ?, name = ?, slug = ?, subtitle = ?, description = ?,
+          category = ?, product_type = ?, primary_category_id = ?, subcategory_id = ?,
+          price = ?, compare_at_price = ?, colors_json = ?, sizes_json = ?,
+          badges_json = ?, is_new_arrival = ?, fabric = ?, care_instructions = ?,
+          fit_notes = ?, specifications_json = ?, stock_quantity = ?,
+          is_in_stock = ?, is_featured = ?, is_active = ?, updated_at = datetime('now')
+         WHERE id = ?`,
+        [
+          d.product_code,
+          d.name,
+          d.slug,
+          d.subtitle,
+          d.description,
+          d.category,
+          d.product_type,
+          d.primary_category_id,
+          d.subcategory_id,
+          d.price,
+          d.compare_at_price,
+          JSON.stringify(d.colors.map((c) => ({ name: c.name, hex: c.hex }))),
+          JSON.stringify(d.sizes),
+          JSON.stringify(d.badges),
+          d.is_new_arrival ? 1 : 0,
+          d.fabric,
+          d.care_instructions,
+          d.fit_notes,
+          JSON.stringify(d.specifications),
+          d.stock_quantity,
+          d.is_in_stock ? 1 : 0,
+          d.is_featured ? 1 : 0,
+          d.is_active ? 1 : 0,
+          id,
+        ]
+      );
+
+      await syncProductRelations(id, d);
+    });
+
+    const updated = await dbGet<Parameters<typeof hydrateProducts>[0][0]>(
+      'SELECT * FROM products WHERE id = ?',
+      [id]
     );
-
-    syncProductRelations(id, d);
-    db.exec('COMMIT;');
-
-    const updated = db
-      .prepare('SELECT * FROM products WHERE id = ?')
-      .get(id) as unknown as Parameters<typeof hydrateProducts>[0][0];
-    const [hydrated] = hydrateProducts([updated]);
+    if (!updated) {
+      res.status(404).json({ success: false, error: 'Product not found.' });
+      return;
+    }
+    const [hydrated] = await hydrateProducts([updated]);
     res.json({
       success: true,
       data: { ...hydrated, collection_ids: d.collection_ids },
     });
   } catch (err) {
-    db.exec('ROLLBACK;');
     const msg = err instanceof Error ? err.message : 'Failed to update product.';
     res.status(400).json({ success: false, error: msg });
   }
 });
 
-adminProductRouter.delete('/:id', (req, res) => {
+adminProductRouter.delete('/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const db = getDb();
-  const existing = db.prepare('SELECT id FROM products WHERE id = ?').get(id);
+  const existing = await dbGet<{ id: number }>('SELECT id FROM products WHERE id = ?', [id]);
   if (!existing) {
     res.status(404).json({ success: false, error: 'Product not found.' });
     return;
   }
-  db.prepare('DELETE FROM products WHERE id = ?').run(id);
+  await dbRun('DELETE FROM products WHERE id = ?', [id]);
   res.json({ success: true, data: { id } });
 });
 

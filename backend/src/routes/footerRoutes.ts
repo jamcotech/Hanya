@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb } from '../db/database.js';
+import { dbGet, dbRun } from '../db/adapter.js';
 import { requireAdmin } from '../middleware/auth.js';
 
 export const publicFooterRouter = Router();
@@ -119,11 +119,8 @@ const newsletterSchema = z.object({
 
 // ---------------- PUBLIC ROUTES ----------------
 
-publicFooterRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const row = db
-    .prepare('SELECT * FROM footer_settings WHERE id = 1')
-    .get() as unknown as FooterSettingsRow | undefined;
+publicFooterRouter.get('/', async (_req, res) => {
+  const row = await dbGet<FooterSettingsRow>('SELECT * FROM footer_settings WHERE id = 1');
 
   if (!row) {
     res.status(404).json({ success: false, error: 'Footer settings not initialized.' });
@@ -136,7 +133,7 @@ publicFooterRouter.get('/', (_req, res) => {
   });
 });
 
-publicFooterRouter.post('/newsletter', (req, res) => {
+publicFooterRouter.post('/newsletter', async (req, res) => {
   const parsed = newsletterSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -146,12 +143,8 @@ publicFooterRouter.post('/newsletter', (req, res) => {
     return;
   }
 
-  const db = getDb();
   const email = parsed.data.email.toLowerCase();
-
-  db.prepare(
-    `INSERT OR IGNORE INTO newsletter_subscribers (email) VALUES (?)`
-  ).run(email);
+  await dbRun(`INSERT OR IGNORE INTO newsletter_subscribers (email) VALUES (?)`, [email]);
 
   res.status(201).json({
     success: true,
@@ -166,11 +159,8 @@ publicFooterRouter.post('/newsletter', (req, res) => {
 
 adminFooterRouter.use(requireAdmin);
 
-adminFooterRouter.get('/', (_req, res) => {
-  const db = getDb();
-  const row = db
-    .prepare('SELECT * FROM footer_settings WHERE id = 1')
-    .get() as unknown as FooterSettingsRow | undefined;
+adminFooterRouter.get('/', async (_req, res) => {
+  const row = await dbGet<FooterSettingsRow>('SELECT * FROM footer_settings WHERE id = 1');
 
   if (!row) {
     res.status(404).json({ success: false, error: 'Footer settings not initialized.' });
@@ -183,7 +173,7 @@ adminFooterRouter.get('/', (_req, res) => {
   });
 });
 
-adminFooterRouter.put('/', (req, res) => {
+adminFooterRouter.put('/', async (req, res) => {
   const parsed = updateFooterSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -195,9 +185,7 @@ adminFooterRouter.put('/', (req, res) => {
   }
 
   const d = parsed.data;
-  const db = getDb();
-
-  db.prepare(
+  await dbRun(
     `UPDATE footer_settings SET
       logo_url = ?,
       brand_description = ?,
@@ -218,31 +206,32 @@ adminFooterRouter.put('/', (req, res) => {
       muted_color = ?,
       accent_color = ?,
       updated_at = datetime('now')
-     WHERE id = 1`
-  ).run(
-    d.logo_url,
-    d.brand_description,
-    JSON.stringify(d.columns),
-    d.contact_email,
-    d.contact_phone,
-    d.contact_address,
-    d.support_hours,
-    JSON.stringify(d.social_links),
-    d.show_newsletter ? 1 : 0,
-    d.newsletter_heading,
-    d.newsletter_subtext,
-    d.copyright_text,
-    d.privacy_policy_url,
-    d.terms_url,
-    d.bg_color,
-    d.text_color,
-    d.muted_color,
-    d.accent_color
+     WHERE id = 1`,
+    [
+      d.logo_url,
+      d.brand_description,
+      JSON.stringify(d.columns),
+      d.contact_email,
+      d.contact_phone,
+      d.contact_address,
+      d.support_hours,
+      JSON.stringify(d.social_links),
+      d.show_newsletter ? 1 : 0,
+      d.newsletter_heading,
+      d.newsletter_subtext,
+      d.copyright_text,
+      d.privacy_policy_url,
+      d.terms_url,
+      d.bg_color,
+      d.text_color,
+      d.muted_color,
+      d.accent_color,
+    ]
   );
 
-  const updated = db
-    .prepare('SELECT * FROM footer_settings WHERE id = 1')
-    .get() as unknown as FooterSettingsRow;
+  const updated = (await dbGet<FooterSettingsRow>(
+    'SELECT * FROM footer_settings WHERE id = 1'
+  ))!;
 
   res.json({
     success: true,

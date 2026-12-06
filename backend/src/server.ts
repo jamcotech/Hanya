@@ -2,7 +2,7 @@ import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
 import { env } from './config/env.js';
-import { runMigrations } from './db/database.js';
+import { ensureDbInitialized } from './db/adapter.js';
 import { seedDatabase } from './db/seed.js';
 import authRoutes from './routes/authRoutes.js';
 import { cartRouter } from './routes/cartRoutes.js';
@@ -25,21 +25,32 @@ app.use(
 
 app.use(
   cors({
-    origin: env.corsOrigin.split(',').map((o) => o.trim()),
+    origin: env.isVercel ? true : env.corsOrigin.split(',').map((o) => o.trim()),
     credentials: true,
   })
 );
 
 app.use(express.json({ limit: '2mb' }));
 
-ensureUploadDirs();
-app.use(
-  '/uploads',
-  express.static(env.uploadDir, {
-    maxAge: '7d',
-    immutable: false,
-  })
-);
+if (!env.isVercel) {
+  ensureUploadDirs();
+  app.use(
+    '/uploads',
+    express.static(env.uploadDir, {
+      maxAge: '7d',
+      immutable: false,
+    })
+  );
+}
+
+app.use('/api', async (_req, _res, next) => {
+  try {
+    await ensureDbInitialized(seedDatabase);
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
 
 app.get('/api/health', (_req, res) => {
   res.json({ success: true, status: 'ok', service: 'atelier-hero-api' });
@@ -76,15 +87,19 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 async function start() {
-  runMigrations();
-  await seedDatabase();
+  await ensureDbInitialized(seedDatabase);
 
   app.listen(env.port, () => {
     console.log(`[server] Atelier Hero API running at http://localhost:${env.port}`);
   });
 }
 
-start().catch((err) => {
-  console.error('[server] Failed to start:', err);
-  process.exit(1);
-});
+if (!env.isVercel && process.env.VERCEL !== '1') {
+  start().catch((err) => {
+    console.error('[server] Failed to start:', err);
+    process.exit(1);
+  });
+}
+
+export { app };
+export default app;

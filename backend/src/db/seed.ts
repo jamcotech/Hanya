@@ -9,7 +9,8 @@ import {
   generateSeedVariantsFromSource,
 } from '../services/imageService.js';
 import { scanAndGroupProductImages } from '../services/productImportService.js';
-import { getDb, runMigrations } from './database.js';
+import { dbAll, dbGet, dbRun, isPostgresMode } from './adapter.js';
+import { runMigrations } from './database.js';
 
 interface SeedSlideDefinition {
   slug: string;
@@ -49,7 +50,7 @@ const SEED_SLIDES: SeedSlideDefinition[] = [
     description: 'Timeless silhouettes crafted in fine handwoven textiles and luminous embroidery.',
     image_alt: 'Signature Couture luxury womenswear editorial campaign',
     button_text: 'Explore Collection',
-    button_url: '#collection-signature',
+    button_url: '/collections/signature-edit',
     secondary_button_text: 'View Lookbook',
     secondary_button_url: '#lookbook-signature',
     text_alignment: 'left',
@@ -68,7 +69,7 @@ const SEED_SLIDES: SeedSlideDefinition[] = [
     description: 'Breathable artisanal prints tailored for effortless daytime elegance.',
     image_alt: 'Summer Lawn 2026 botanical print luxury fashion banner',
     button_text: 'Shop Lawn',
-    button_url: '#collection-lawn',
+    button_url: '/collections/summer-lawn',
     secondary_button_text: '',
     secondary_button_url: '',
     text_alignment: 'left',
@@ -87,7 +88,7 @@ const SEED_SLIDES: SeedSlideDefinition[] = [
     description: 'Richly textured winter weaves designed with modern architectural drape.',
     image_alt: 'Heritage Khaddar autumn winter luxury apparel campaign',
     button_text: 'Discover Khaddar',
-    button_url: '#collection-khaddar',
+    button_url: '/collections/heritage-khaddar',
     secondary_button_text: 'Craftsmanship',
     secondary_button_url: '#craft-khaddar',
     text_alignment: 'right',
@@ -106,7 +107,7 @@ const SEED_SLIDES: SeedSlideDefinition[] = [
     description: 'Sharp structure meets understated luxury in every hand-finished stitch.',
     image_alt: 'Menswear Atelier tailored luxury menswear editorial',
     button_text: 'Shop Menswear',
-    button_url: '#collection-menswear',
+    button_url: '/collections/menswear-atelier',
     secondary_button_text: '',
     secondary_button_url: '',
     text_alignment: 'left',
@@ -125,7 +126,7 @@ const SEED_SLIDES: SeedSlideDefinition[] = [
     description: 'Effortless day-to-evening silhouettes with refined tonal detailing.',
     image_alt: 'Contemporary Pret-a-Porter luxury ready to wear collection',
     button_text: 'Shop Pret',
-    button_url: '#collection-pret',
+    button_url: '/collections/pret-a-porter',
     secondary_button_text: '',
     secondary_button_url: '',
     text_alignment: 'center',
@@ -144,7 +145,7 @@ const SEED_SLIDES: SeedSlideDefinition[] = [
     description: 'A study in movement, light, and artisanal textile heritage.',
     image_alt: 'Maison Editorial campaign film still',
     button_text: 'Explore Editorial',
-    button_url: '#editorial',
+    button_url: '/collections/maison-editorial',
     secondary_button_text: '',
     secondary_button_url: '',
     text_alignment: 'left',
@@ -157,93 +158,113 @@ const SEED_SLIDES: SeedSlideDefinition[] = [
   },
 ];
 
+const STATIC_PRODUCT_IMAGE_COUNTS: Record<string, number> = {
+  'PRO-01': 5,
+  'PRO-02': 4,
+  'PRO-03': 4,
+  'PRO-04': 4,
+  'PRO-05': 2,
+  'PRO-06': 4,
+};
+
 export async function seedDatabase(): Promise<void> {
-  const db = getDb();
+  const useCloudMedia = isPostgresMode() || env.isVercel || !fs.existsSync(env.sourceHeroImagesDir);
+  const mediaPrefix = useCloudMedia ? '/seed-media' : '/uploads';
 
   // 1. Seed default admin if none exists
-  const adminCount = db.prepare('SELECT COUNT(*) as cnt FROM admins').get() as { cnt: number };
-  if (adminCount.cnt === 0) {
+  const adminCount = await dbGet<{ cnt: number | string }>('SELECT COUNT(*) as cnt FROM admins');
+  if (Number(adminCount?.cnt || 0) === 0) {
     const passwordHash = await bcrypt.hash(env.adminPassword, 12);
-    db.prepare(
-      `INSERT INTO admins (email, password_hash, name, role) VALUES (?, ?, ?, 'admin')`
-    ).run(env.adminEmail, passwordHash, 'Atelier Administrator');
+    await dbRun(
+      `INSERT INTO admins (email, password_hash, name, role) VALUES (?, ?, ?, 'admin')`,
+      [env.adminEmail, passwordHash, 'Atelier Administrator']
+    );
     console.log(`[seed] Created default admin user (${env.adminEmail})`);
   }
 
   // 2. Seed hero slides if none exist
-  const slideCount = db.prepare('SELECT COUNT(*) as cnt FROM hero_slides').get() as { cnt: number };
-  if (slideCount.cnt === 0) {
-    if (!fs.existsSync(env.sourceHeroImagesDir)) {
-      throw new Error(`Source hero images directory not found: ${env.sourceHeroImagesDir}`);
-    }
-
-    const insertStmt = db.prepare(
-      `INSERT INTO hero_slides (
-        title, subtitle, description, desktop_image, mobile_image, image_alt,
-        button_text, button_url, secondary_button_text, secondary_button_url,
-        text_alignment, text_position, text_color, overlay_opacity, image_position,
-        display_order, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-
+  const slideCount = await dbGet<{ cnt: number | string }>('SELECT COUNT(*) as cnt FROM hero_slides');
+  if (Number(slideCount?.cnt || 0) === 0) {
     for (const slide of SEED_SLIDES) {
-      const sourcePath = path.join(env.sourceHeroImagesDir, slide.sourceFile);
-      if (!fs.existsSync(sourcePath)) {
-        throw new Error(`Missing required source hero image: ${sourcePath}`);
+      let desktopUrl = `${mediaPrefix}/desktop/${slide.slug}-desktop.webp`;
+      let mobileUrl = `${mediaPrefix}/mobile/${slide.slug}-mobile.webp`;
+
+      if (!useCloudMedia) {
+        const sourcePath = path.join(env.sourceHeroImagesDir, slide.sourceFile);
+        if (fs.existsSync(sourcePath)) {
+          const generated = await generateSeedVariantsFromSource(sourcePath, slide.slug);
+          desktopUrl = generated.desktopUrl;
+          mobileUrl = generated.mobileUrl;
+        }
       }
 
-      const { desktopUrl, mobileUrl } = await generateSeedVariantsFromSource(
-        sourcePath,
-        slide.slug
-      );
-
-      insertStmt.run(
-        slide.title,
-        slide.subtitle,
-        slide.description,
-        desktopUrl,
-        mobileUrl,
-        slide.image_alt,
-        slide.button_text,
-        slide.button_url,
-        slide.secondary_button_text,
-        slide.secondary_button_url,
-        slide.text_alignment,
-        slide.text_position,
-        slide.text_color,
-        slide.overlay_opacity,
-        slide.image_position,
-        slide.display_order,
-        slide.is_active
+      await dbRun(
+        `INSERT INTO hero_slides (
+          title, subtitle, description, desktop_image, mobile_image, image_alt,
+          button_text, button_url, secondary_button_text, secondary_button_url,
+          text_alignment, text_position, text_color, overlay_opacity, image_position,
+          display_order, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          slide.title,
+          slide.subtitle,
+          slide.description,
+          desktopUrl,
+          mobileUrl,
+          slide.image_alt,
+          slide.button_text,
+          slide.button_url,
+          slide.secondary_button_text,
+          slide.secondary_button_url,
+          slide.text_alignment,
+          slide.text_position,
+          slide.text_color,
+          slide.overlay_opacity,
+          slide.image_position,
+          slide.display_order,
+          slide.is_active,
+        ]
       );
     }
-
-    console.log(`[seed] Seeded ${SEED_SLIDES.length} hero slides from ${env.sourceHeroImagesDir}`);
+    console.log(`[seed] Seeded ${SEED_SLIDES.length} hero slides.`);
   }
 
   // 3. Seed footer settings if not present
-  const footerExists = db.prepare('SELECT 1 FROM footer_settings WHERE id = 1').get();
+  const footerExists = await dbGet('SELECT 1 as ok FROM footer_settings WHERE id = 1');
   if (!footerExists) {
-    const logoFilePath = path.join(
-      env.sourceLogoDir,
-      'a_clean_png_logo_on_a_white_background_the_same_d.png'
-    );
-    if (!fs.existsSync(logoFilePath)) {
-      throw new Error(`Missing required brand logo file: ${logoFilePath}`);
+    let logos = [
+      {
+        id: 'transparent',
+        label: 'Primary Transparent Logo (Recommended)',
+        url: `${mediaPrefix}/logos/hania-logo-transparent.png`,
+      },
+      {
+        id: 'original',
+        label: 'Original White-Background Logo',
+        url: `${mediaPrefix}/logos/hania-logo-original.png`,
+      },
+    ];
+
+    if (!useCloudMedia && fs.existsSync(env.sourceLogoDir)) {
+      const logoFilePath = path.join(
+        env.sourceLogoDir,
+        'a_clean_png_logo_on_a_white_background_the_same_d.png'
+      );
+      if (fs.existsSync(logoFilePath)) {
+        logos = await generateSeedLogoAssets(logoFilePath);
+      }
     }
 
-    const logos = await generateSeedLogoAssets(logoFilePath);
-    const defaultLogoUrl = logos[0]?.url || '/uploads/logos/hania-logo-transparent.png';
-
+    const defaultLogoUrl = logos[0]?.url || `${mediaPrefix}/logos/hania-logo-transparent.png`;
     const defaultColumns = [
       {
         heading: 'Collections',
         links: [
-          { label: 'Signature Edit', url: '#collection-signature' },
-          { label: "Summer Lawn '26", url: '#collection-lawn' },
-          { label: 'Heritage Khaddar', url: '#collection-khaddar' },
-          { label: 'Menswear Atelier', url: '#collection-menswear' },
-          { label: 'Pret-a-Porter', url: '#collection-pret' },
+          { label: 'Signature Edit', url: '/collections/signature-edit' },
+          { label: "Summer Lawn '26", url: '/collections/summer-lawn' },
+          { label: 'Heritage Khaddar', url: '/collections/heritage-khaddar' },
+          { label: 'Menswear Atelier', url: '/collections/menswear-atelier' },
+          { label: 'Pret-a-Porter', url: '/collections/pret-a-porter' },
         ],
       },
       {
@@ -261,7 +282,7 @@ export async function seedDatabase(): Promise<void> {
         links: [
           { label: 'About Hania Clothing Co.', url: '#about' },
           { label: 'Artisanal Craftsmanship', url: '#craftsmanship' },
-          { label: 'Editorial Lookbook', url: '#editorial' },
+          { label: 'Editorial Lookbook', url: '/collections/maison-editorial' },
           { label: 'Store Locator', url: '#stores' },
         ],
       },
@@ -273,95 +294,87 @@ export async function seedDatabase(): Promise<void> {
       { platform: 'Pinterest', url: '#social-pinterest' },
     ];
 
-    db.prepare(
+    await dbRun(
       `INSERT INTO footer_settings (
         id, logo_url, available_logos_json, brand_description, columns_json,
         contact_email, contact_phone, contact_address, support_hours,
         social_links_json, show_newsletter, newsletter_heading, newsletter_subtext,
         copyright_text, privacy_policy_url, terms_url,
         bg_color, text_color, muted_color, accent_color
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      defaultLogoUrl,
-      JSON.stringify(logos),
-      'Timeless luxury apparel crafted with heritage textiles, modern silhouettes, and understated elegance.',
-      JSON.stringify(defaultColumns),
-      'care@example-brand.com',
-      '+00 000 000 0000',
-      'Flagship Boutique Address (Edit in Admin)',
-      'Mon – Sat, 10:00 AM – 7:00 PM',
-      JSON.stringify(defaultSocials),
-      'Newsletter Signup',
-      'Subscribe to receive private previews, seasonal lookbooks, and atelier updates.',
-      '© 2026 Hania Clothing Co. All rights reserved.',
-      '#privacy-policy',
-      '#terms-and-conditions',
-      '#F7F5F2',
-      '#1C1917',
-      '#6B6560',
-      '#4E2508'
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        defaultLogoUrl,
+        JSON.stringify(logos),
+        'Timeless luxury apparel crafted with heritage textiles, modern silhouettes, and understated elegance.',
+        JSON.stringify(defaultColumns),
+        'care@example-brand.com',
+        '+00 000 000 0000',
+        'Flagship Boutique Address (Edit in Admin)',
+        'Mon – Sat, 10:00 AM – 7:00 PM',
+        JSON.stringify(defaultSocials),
+        'Newsletter Signup',
+        'Subscribe to receive private previews, seasonal lookbooks, and atelier updates.',
+        '© 2026 Hania Clothing Co. All rights reserved.',
+        '#privacy-policy',
+        '#terms-and-conditions',
+        '#F7F5F2',
+        '#1C1917',
+        '#6B6560',
+        '#4E2508',
+      ]
     );
-    console.log('[seed] Seeded default footer settings and brand logo assets.');
   }
 
-  // 4. Seed collections & link hero slides to /collections/<slug>
-  const collectionCount = db.prepare('SELECT COUNT(*) as cnt FROM collections').get() as {
-    cnt: number;
-  };
-  if (collectionCount.cnt === 0) {
-    const bannerSource = path.join(env.sourceHeroImagesDir, 'Product page banner.png');
-    if (!fs.existsSync(bannerSource)) {
-      throw new Error(`Missing collection banner image: ${bannerSource}`);
-    }
+  // 4. Seed collections
+  const collectionCount = await dbGet<{ cnt: number | string }>('SELECT COUNT(*) as cnt FROM collections');
+  if (Number(collectionCount?.cnt || 0) === 0) {
+    let bannerDesktop = `${mediaPrefix}/banners/product-page-banner-desktop.webp`;
+    let bannerMobile = `${mediaPrefix}/banners/product-page-banner-mobile.webp`;
 
-    const { desktopUrl: bannerDesktop, mobileUrl: bannerMobile } =
-      await generateCollectionBannerVariants(bannerSource, 'product-page');
+    if (!useCloudMedia) {
+      const bannerSource = path.join(env.sourceHeroImagesDir, 'Product page banner.png');
+      if (fs.existsSync(bannerSource)) {
+        const res = await generateCollectionBannerVariants(bannerSource, 'product-page');
+        bannerDesktop = res.desktopUrl;
+        bannerMobile = res.mobileUrl;
+      }
+    }
 
     const seedCollections = [
       {
         name: 'The Signature Edit',
         slug: 'signature-edit',
-        description:
-          'Timeless silhouettes crafted in fine handwoven textiles and luminous embroidery.',
+        description: 'Timeless silhouettes crafted in fine handwoven textiles and luminous embroidery.',
         seo_title: 'The Signature Edit | Hania Clothing Co.',
         seo_description: 'Shop The Signature Edit couture & luxury ensembles.',
-        heroMatch: '#collection-signature',
       },
       {
         name: "Summer Lawn '26",
         slug: 'summer-lawn',
-        description:
-          'Breathable artisanal botanical prints tailored for effortless daytime elegance.',
+        description: 'Breathable artisanal botanical prints tailored for effortless daytime elegance.',
         seo_title: "Summer Lawn '26 | Hania Clothing Co.",
         seo_description: 'Explore breathable luxury Summer Lawn 2026.',
-        heroMatch: '#collection-lawn',
       },
       {
         name: 'Heritage Khaddar',
         slug: 'heritage-khaddar',
-        description:
-          'Richly textured winter weaves designed with modern architectural drape.',
+        description: 'Richly textured winter weaves designed with modern architectural drape.',
         seo_title: 'Heritage Khaddar | Hania Clothing Co.',
         seo_description: 'Shop Heritage Khaddar autumn & winter collection.',
-        heroMatch: '#collection-khaddar',
       },
       {
         name: 'The Menswear Atelier',
         slug: 'menswear-atelier',
-        description:
-          'Sharp structure meets understated luxury in every hand-finished stitch.',
+        description: 'Sharp structure meets understated luxury in every hand-finished stitch.',
         seo_title: 'The Menswear Atelier | Hania Clothing Co.',
         seo_description: 'Explore bespoke menswear tailoring.',
-        heroMatch: '#collection-menswear',
       },
       {
         name: 'Pret-a-Porter',
         slug: 'pret-a-porter',
-        description:
-          'Effortless day-to-evening silhouettes with refined tonal detailing.',
+        description: 'Effortless day-to-evening silhouettes with refined tonal detailing.',
         seo_title: 'Pret-a-Porter | Hania Clothing Co.',
         seo_description: 'Shop contemporary ready-to-wear Pret-a-Porter.',
-        heroMatch: '#collection-pret',
       },
       {
         name: 'Maison Editorial',
@@ -369,48 +382,89 @@ export async function seedDatabase(): Promise<void> {
         description: 'A study in movement, light, and artisanal textile heritage.',
         seo_title: 'Maison Editorial | Hania Clothing Co.',
         seo_description: 'Discover the Maison Editorial campaign pieces.',
-        heroMatch: '#editorial',
       },
     ];
 
-    const colStmt = db.prepare(
-      `INSERT INTO collections (
-        name, slug, description, desktop_banner, mobile_banner,
-        seo_title, seo_description, display_order, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
-    );
-
-    const updateHeroStmt = db.prepare(
-      `UPDATE hero_slides SET button_url = ? WHERE button_url = ?`
-    );
-
-    seedCollections.forEach((col, idx) => {
-      colStmt.run(
-        col.name,
-        col.slug,
-        col.description,
-        bannerDesktop,
-        bannerMobile,
-        col.seo_title,
-        col.seo_description,
-        idx
+    for (let idx = 0; idx < seedCollections.length; idx++) {
+      const col = seedCollections[idx];
+      await dbRun(
+        `INSERT INTO collections (
+          name, slug, description, desktop_banner, mobile_banner,
+          seo_title, seo_description, display_order, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        [
+          col.name,
+          col.slug,
+          col.description,
+          bannerDesktop,
+          bannerMobile,
+          col.seo_title,
+          col.seo_description,
+          idx,
+        ]
       );
-      updateHeroStmt.run(`/collections/${col.slug}`, col.heroMatch);
-    });
-
-    console.log(`[seed] Seeded ${seedCollections.length} collections and linked hero slide URLs.`);
+    }
   }
 
-  // 5. Import & group supplied product images (PRO-01 .. PRO-06)
-  const productCount = db.prepare('SELECT COUNT(*) as cnt FROM products').get() as {
-    cnt: number;
-  };
-  if (productCount.cnt === 0) {
-    const report = scanAndGroupProductImages();
-    if (report.groups.length === 0) {
-      throw new Error(`No product image groups found in ${env.sourceProductsDir}`);
+  // 5. Seed sizes
+  const sizeCount = await dbGet<{ cnt: number | string }>('SELECT COUNT(*) as cnt FROM product_sizes');
+  if (Number(sizeCount?.cnt || 0) === 0) {
+    const defaultSizes = ['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL', 'Standard'];
+    for (let i = 0; i < defaultSizes.length; i++) {
+      await dbRun(
+        'INSERT INTO product_sizes (name, display_order, is_active) VALUES (?, ?, 1)',
+        [defaultSizes[i], i]
+      );
+    }
+  }
+
+  // 6. Seed categories
+  const catCount = await dbGet<{ cnt: number | string }>('SELECT COUNT(*) as cnt FROM categories');
+  if (Number(catCount?.cnt || 0) === 0) {
+    const wRes = await dbRun(
+      'INSERT INTO categories (name, slug, parent_id, display_order, is_active) VALUES (?, ?, NULL, 0, 1)',
+      ['Women', 'women']
+    );
+    const mRes = await dbRun(
+      'INSERT INTO categories (name, slug, parent_id, display_order, is_active) VALUES (?, ?, NULL, 1, 1)',
+      ['Men', 'men']
+    );
+
+    const womenSubs = [
+      ['Three Piece', 'women-three-piece'],
+      ['Two Piece', 'women-two-piece'],
+      ['Khaddar', 'women-khaddar'],
+      ['Dresses', 'women-dresses'],
+      ['Shirts', 'women-shirts'],
+      ['Trousers', 'women-trousers'],
+      ['Winter Wear', 'women-winter-wear'],
+    ];
+    for (let i = 0; i < womenSubs.length; i++) {
+      await dbRun(
+        'INSERT INTO categories (name, slug, parent_id, display_order, is_active) VALUES (?, ?, ?, ?, 1)',
+        [womenSubs[i][0], womenSubs[i][1], wRes.lastInsertRowid, i]
+      );
     }
 
+    const menSubs = [
+      ['Shirts', 'men-shirts'],
+      ['T-Shirts', 'men-t-shirts'],
+      ['Trousers', 'men-trousers'],
+      ['Jeans', 'men-jeans'],
+      ['Khaddar', 'men-khaddar'],
+      ['Winter Wear', 'men-winter-wear'],
+    ];
+    for (let i = 0; i < menSubs.length; i++) {
+      await dbRun(
+        'INSERT INTO categories (name, slug, parent_id, display_order, is_active) VALUES (?, ?, ?, ?, 1)',
+        [menSubs[i][0], menSubs[i][1], mRes.lastInsertRowid, i]
+      );
+    }
+  }
+
+  // 7. Seed products + grouped images + variants
+  const productCount = await dbGet<{ cnt: number | string }>('SELECT COUNT(*) as cnt FROM products');
+  if (Number(productCount?.cnt || 0) === 0) {
     const PRODUCT_META: Record<
       string,
       {
@@ -427,6 +481,14 @@ export async function seedDatabase(): Promise<void> {
         is_featured: number;
         sales_count: number;
         collectionSlugs: string[];
+        primary: 'men' | 'women';
+        subSlug: string;
+        badges: string[];
+        isNew: number;
+        fabric: string;
+        care: string;
+        fit: string;
+        specs: { label: string; value: string }[];
       }
     > = {
       'PRO-01': {
@@ -435,7 +497,7 @@ export async function seedDatabase(): Promise<void> {
         subtitle: 'READY TO WEAR · SUMMER EDITION',
         description:
           'Three-piece embroidered ensemble featuring delicate threadwork, scalloped organza borders, and a fluid chiffon dupatta.',
-        category: 'Ready to Wear',
+        category: 'Women',
         product_type: '3 Piece',
         price: 8950,
         compare_at_price: 10500,
@@ -447,6 +509,17 @@ export async function seedDatabase(): Promise<void> {
         is_featured: 1,
         sales_count: 142,
         collectionSlugs: ['signature-edit', 'summer-lawn', 'pret-a-porter'],
+        primary: 'women',
+        subSlug: 'women-three-piece',
+        badges: ['BESTSELLER'],
+        isNew: 1,
+        fabric: 'Fine Swiss Voile Lawn with Pure Chiffon Dupatta',
+        care: 'Dry clean recommended. Steam iron on low heat.',
+        fit: 'Relaxed A-line tailored silhouette; model wears size S.',
+        specs: [
+          { label: 'Work', value: 'Zari & Resham Embroidery' },
+          { label: 'Pieces', value: '3 Piece (Shirt, Trouser, Dupatta)' },
+        ],
       },
       'PRO-02': {
         name: 'Botanical Printed Lawn Kurta Set',
@@ -454,7 +527,7 @@ export async function seedDatabase(): Promise<void> {
         subtitle: 'UNSTITCHED · BOTANICAL WEAVES',
         description:
           'Breathable fine-count lawn shirt paired with an artisanal printed dupatta and dyed cotton trousers.',
-        category: 'Unstitched',
+        category: 'Women',
         product_type: '3 Piece',
         price: 5490,
         compare_at_price: null,
@@ -466,6 +539,17 @@ export async function seedDatabase(): Promise<void> {
         is_featured: 1,
         sales_count: 118,
         collectionSlugs: ['summer-lawn', 'signature-edit'],
+        primary: 'women',
+        subSlug: 'women-three-piece',
+        badges: ['NEW'],
+        isNew: 1,
+        fabric: '100% Combed Cotton Lawn',
+        care: 'Machine wash cold gentle cycle. Line dry in shade.',
+        fit: 'Unstitched 3-piece fabric set (customizable tailoring).',
+        specs: [
+          { label: 'Print', value: 'Botanical Digital Print' },
+          { label: 'Pieces', value: '3 Piece Unstitched' },
+        ],
       },
       'PRO-03': {
         name: 'Handwoven Khaddar Shirt & Shawl',
@@ -473,7 +557,7 @@ export async function seedDatabase(): Promise<void> {
         subtitle: 'READY TO WEAR · AUTUMN WINTER',
         description:
           'Richly textured winter khaddar silhouette finished with tonal resham embroidery and a woven wool-blend shawl.',
-        category: 'Ready to Wear',
+        category: 'Women',
         product_type: '3 Piece',
         price: 9450,
         compare_at_price: 11200,
@@ -485,6 +569,17 @@ export async function seedDatabase(): Promise<void> {
         is_featured: 1,
         sales_count: 96,
         collectionSlugs: ['heritage-khaddar', 'signature-edit', 'maison-editorial'],
+        primary: 'women',
+        subSlug: 'women-khaddar',
+        badges: ['EXCLUSIVE'],
+        isNew: 0,
+        fabric: 'Handwoven Winter Khaddar & Wool-Blend Shawl',
+        care: 'Dry clean only to preserve handwoven texture.',
+        fit: 'Structured straight-cut shirt; model wears size S.',
+        specs: [
+          { label: 'Season', value: 'Autumn / Winter' },
+          { label: 'Pieces', value: '3 Piece with Woven Shawl' },
+        ],
       },
       'PRO-04': {
         name: 'Marigold Festive Jacquard Suit',
@@ -492,7 +587,7 @@ export async function seedDatabase(): Promise<void> {
         subtitle: 'COUTURE · FESTIVE EDIT',
         description:
           'Luminous self-jacquard shirt accented with metallic gota detailing and matching tailored bottoms.',
-        category: 'Couture',
+        category: 'Women',
         product_type: '2 Piece',
         price: 7850,
         compare_at_price: null,
@@ -504,6 +599,17 @@ export async function seedDatabase(): Promise<void> {
         is_featured: 1,
         sales_count: 84,
         collectionSlugs: ['signature-edit', 'pret-a-porter', 'maison-editorial'],
+        primary: 'women',
+        subSlug: 'women-two-piece',
+        badges: ['NEW'],
+        isNew: 1,
+        fabric: 'Luminous Self-Jacquard Cotton Blend',
+        care: 'Dry clean or gentle hand wash in cold water.',
+        fit: 'Classic straight-fit kurta; model wears size S.',
+        specs: [
+          { label: 'Detailing', value: 'Gota & Metallic Piping' },
+          { label: 'Pieces', value: '2 Piece (Shirt & Trouser)' },
+        ],
       },
       'PRO-05': {
         name: 'Tailored Linen Menswear Kurta',
@@ -511,7 +617,7 @@ export async function seedDatabase(): Promise<void> {
         subtitle: 'MENSWEAR ATELIER · BESPOKE',
         description:
           'Crisp architectural collar and concealed placket crafted in breathable European-blend linen.',
-        category: 'Menswear',
+        category: 'Men',
         product_type: '2 Piece',
         price: 6900,
         compare_at_price: 7900,
@@ -523,6 +629,17 @@ export async function seedDatabase(): Promise<void> {
         is_featured: 1,
         sales_count: 75,
         collectionSlugs: ['menswear-atelier', 'signature-edit'],
+        primary: 'men',
+        subSlug: 'men-shirts',
+        badges: ['BESTSELLER'],
+        isNew: 0,
+        fabric: 'Breathable European-Blend Linen',
+        care: 'Machine wash cold. Press with steam while slightly damp.',
+        fit: 'Tailored regular fit; model wears size M.',
+        specs: [
+          { label: 'Collar', value: 'Architectural Band Collar' },
+          { label: 'Pieces', value: '2 Piece Kurta Shalwar' },
+        ],
       },
       'PRO-06': {
         name: 'Noir Velvet & Silk Evening Edit',
@@ -530,7 +647,7 @@ export async function seedDatabase(): Promise<void> {
         subtitle: 'MAISON EDITORIAL · LIMITED',
         description:
           'Plush micro-velvet kurta with hand-worked antique tilla motifs and a pure silk organza drape.',
-        category: 'Couture',
+        category: 'Women',
         product_type: '3 Piece',
         price: 12900,
         compare_at_price: 14900,
@@ -542,231 +659,145 @@ export async function seedDatabase(): Promise<void> {
         is_featured: 1,
         sales_count: 164,
         collectionSlugs: ['maison-editorial', 'heritage-khaddar', 'signature-edit'],
+        primary: 'women',
+        subSlug: 'women-winter-wear',
+        badges: ['LIMITED EDITION'],
+        isNew: 1,
+        fabric: 'Plush Micro-Velvet with Pure Silk Organza Dupatta',
+        care: 'Professional dry clean only. Store hung away from moisture.',
+        fit: 'Fluid evening silhouette; model wears size S.',
+        specs: [
+          { label: 'Embellishment', value: 'Antique Tilla & Marori' },
+          { label: 'Pieces', value: '3 Piece Couture Edit' },
+        ],
       },
     };
 
-    const insertProd = db.prepare(
-      `INSERT INTO products (
-        product_code, name, slug, subtitle, description, category, product_type,
-        price, compare_at_price, colors_json, sizes_json, stock_quantity,
-        is_in_stock, is_featured, sales_count, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1)`
-    );
+    const womenCat = await dbGet<{ id: number }>("SELECT id FROM categories WHERE slug = 'women'");
+    const menCat = await dbGet<{ id: number }>("SELECT id FROM categories WHERE slug = 'men'");
+    const allSizes = await dbAll<{ id: number; name: string }>('SELECT id, name FROM product_sizes');
+    const sizeIdMap = new Map(allSizes.map((s) => [s.name, s.id]));
 
-    const insertImg = db.prepare(
-      `INSERT INTO product_images (product_id, image_url, alt_text, display_order, is_primary)
-       VALUES (?, ?, ?, ?, ?)`
-    );
+    const localReport = !useCloudMedia ? scanAndGroupProductImages() : null;
 
-    const colLookup = db.prepare('SELECT id FROM collections WHERE slug = ?');
-    const insertColProd = db.prepare(
-      'INSERT OR IGNORE INTO collection_products (collection_id, product_id, display_order) VALUES (?, ?, ?)'
-    );
+    for (const [code, meta] of Object.entries(PRODUCT_META)) {
+      const primaryCatId = meta.primary === 'men' ? menCat?.id ?? null : womenCat?.id ?? null;
+      const subRow = await dbGet<{ id: number }>('SELECT id FROM categories WHERE slug = ?', [
+        meta.subSlug,
+      ]);
 
-    for (const group of report.groups) {
-      const meta = PRODUCT_META[group.productCode] || {
-        name: `Atelier Piece ${group.productCode}`,
-        slug: group.productCode.toLowerCase(),
-        subtitle: 'ATELIER COLLECTION',
-        description: 'Crafted luxury garment from Hania Clothing Co.',
-        category: 'Ready to Wear',
-        product_type: '3 Piece',
-        price: 7500,
-        compare_at_price: null,
-        colors: [{ name: 'Ivory', hex: '#F3EFE6' }],
-        sizes: ['S', 'M', 'L'],
-        is_featured: 0,
-        sales_count: 10,
-        collectionSlugs: ['signature-edit'],
-      };
-
-      const res = insertProd.run(
-        group.productCode,
-        meta.name,
-        meta.slug,
-        meta.subtitle,
-        meta.description,
-        meta.category,
-        meta.product_type,
-        meta.price,
-        meta.compare_at_price,
-        JSON.stringify(meta.colors),
-        JSON.stringify(meta.sizes),
-        25,
-        meta.is_featured,
-        meta.sales_count
+      const prodRes = await dbRun(
+        `INSERT INTO products (
+          product_code, name, slug, subtitle, description, category, product_type,
+          primary_category_id, subcategory_id, price, compare_at_price,
+          colors_json, sizes_json, badges_json, is_new_arrival,
+          fabric, care_instructions, fit_notes, specifications_json,
+          stock_quantity, is_in_stock, is_featured, sales_count, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 25, 1, ?, ?, 1)`,
+        [
+          code,
+          meta.name,
+          meta.slug,
+          meta.subtitle,
+          meta.description,
+          meta.category,
+          meta.product_type,
+          primaryCatId,
+          subRow?.id ?? null,
+          meta.price,
+          meta.compare_at_price,
+          JSON.stringify(meta.colors),
+          JSON.stringify(meta.sizes),
+          JSON.stringify(meta.badges),
+          meta.isNew,
+          meta.fabric,
+          meta.care,
+          meta.fit,
+          JSON.stringify(meta.specs),
+          meta.is_featured,
+          meta.sales_count,
+        ]
       );
 
-      const productId = Number(res.lastInsertRowid);
+      const productId = prodRes.lastInsertRowid;
 
-      for (let i = 0; i < group.images.length; i++) {
-        const img = group.images[i];
-        const outBase = `${group.productCode.toLowerCase()}-${i + 1}`;
-        const url = await generateProductImageAsset(img.sourcePath, outBase);
-        insertImg.run(
-          productId,
-          url,
-          `${meta.name} — View ${i + 1}`,
-          i,
-          i === 0 ? 1 : 0
-        );
-      }
-
-      meta.collectionSlugs.forEach((slug, idx) => {
-        const colRow = colLookup.get(slug) as { id: number } | undefined;
-        if (colRow) {
-          insertColProd.run(colRow.id, productId, idx);
-        }
-      });
-    }
-
-    console.log(
-      `[seed] Imported ${report.totalProductsIdentified} products (${report.totalMatchedImages} grouped images, ${report.unmatchedFiles.length} unmatched).`
-    );
-  }
-
-  // 6. Seed default product sizes
-  const sizeCount = db.prepare('SELECT COUNT(*) as cnt FROM product_sizes').get() as {
-    cnt: number;
-  };
-  if (sizeCount.cnt === 0) {
-    const defaultSizes = ['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL', 'Standard'];
-    const sizeStmt = db.prepare(
-      'INSERT INTO product_sizes (name, display_order, is_active) VALUES (?, ?, 1)'
-    );
-    defaultSizes.forEach((s, idx) => sizeStmt.run(s, idx));
-    console.log(`[seed] Seeded ${defaultSizes.length} default sizes.`);
-  }
-
-  // 7. Seed Men & Women categories + subcategories
-  const catCount = db.prepare('SELECT COUNT(*) as cnt FROM categories').get() as {
-    cnt: number;
-  };
-  if (catCount.cnt === 0) {
-    const insCat = db.prepare(
-      'INSERT INTO categories (name, slug, parent_id, display_order, is_active) VALUES (?, ?, ?, ?, 1)'
-    );
-    const womenId = Number(insCat.run('Women', 'women', null, 0).lastInsertRowid);
-    const menId = Number(insCat.run('Men', 'men', null, 1).lastInsertRowid);
-
-    const womenSubs = [
-      ['Three Piece', 'women-three-piece'],
-      ['Two Piece', 'women-two-piece'],
-      ['Khaddar', 'women-khaddar'],
-      ['Dresses', 'women-dresses'],
-      ['Shirts', 'women-shirts'],
-      ['Trousers', 'women-trousers'],
-      ['Winter Wear', 'women-winter-wear'],
-    ];
-    womenSubs.forEach(([name, slug], i) => insCat.run(name, slug, womenId, i));
-
-    const menSubs = [
-      ['Shirts', 'men-shirts'],
-      ['T-Shirts', 'men-t-shirts'],
-      ['Trousers', 'men-trousers'],
-      ['Jeans', 'men-jeans'],
-      ['Khaddar', 'men-khaddar'],
-      ['Winter Wear', 'men-winter-wear'],
-    ];
-    menSubs.forEach(([name, slug], i) => insCat.run(name, slug, menId, i));
-    console.log('[seed] Seeded Men & Women categories and subcategories.');
-  }
-
-  // 8. Backfill normalized product_colors, color_id on product_images, product_variants, categories, and badges
-  const colorCount = db.prepare('SELECT COUNT(*) as cnt FROM product_colors').get() as {
-    cnt: number;
-  };
-  if (colorCount.cnt === 0) {
-    const womenCat = db.prepare("SELECT id FROM categories WHERE slug = 'women'").get() as
-      | { id: number }
-      | undefined;
-    const menCat = db.prepare("SELECT id FROM categories WHERE slug = 'men'").get() as
-      | { id: number }
-      | undefined;
-    const subLookup = db.prepare('SELECT id FROM categories WHERE slug = ?');
-    const sizeLookup = db.prepare('SELECT id FROM product_sizes WHERE name = ?');
-
-    const allProds = db
-      .prepare('SELECT id, product_code, price, compare_at_price, colors_json, sizes_json FROM products')
-      .all() as unknown as {
-      id: number;
-      product_code: string;
-      price: number;
-      compare_at_price: number | null;
-      colors_json: string;
-      sizes_json: string;
-    }[];
-
-    const insColor = db.prepare(
-      'INSERT INTO product_colors (product_id, name, hex, display_order, is_active) VALUES (?, ?, ?, ?, 1)'
-    );
-    const insVariant = db.prepare(
-      `INSERT INTO product_variants (
-        product_id, color_id, size_id, sku, regular_price, sale_price, stock_quantity, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
-    );
-
-    const SUB_MAP: Record<string, { primary: 'men' | 'women'; subSlug: string; badges: string[]; isNew: number }> = {
-      'PRO-01': { primary: 'women', subSlug: 'women-three-piece', badges: ['BESTSELLER'], isNew: 1 },
-      'PRO-02': { primary: 'women', subSlug: 'women-three-piece', badges: ['NEW'], isNew: 1 },
-      'PRO-03': { primary: 'women', subSlug: 'women-khaddar', badges: ['EXCLUSIVE'], isNew: 0 },
-      'PRO-04': { primary: 'women', subSlug: 'women-two-piece', badges: ['NEW'], isNew: 1 },
-      'PRO-05': { primary: 'men', subSlug: 'men-shirts', badges: ['BESTSELLER'], isNew: 0 },
-      'PRO-06': { primary: 'women', subSlug: 'women-winter-wear', badges: ['LIMITED EDITION'], isNew: 1 },
-    };
-
-    for (const p of allProds) {
-      const mapping = SUB_MAP[p.product_code];
-      const primaryCatId = mapping?.primary === 'men' ? menCat?.id ?? null : womenCat?.id ?? null;
-      const subRow = mapping ? (subLookup.get(mapping.subSlug) as { id: number } | undefined) : undefined;
-
-      db.prepare(
-        'UPDATE products SET primary_category_id = ?, subcategory_id = ?, badges_json = ?, is_new_arrival = ? WHERE id = ?'
-      ).run(
-        primaryCatId,
-        subRow?.id ?? null,
-        JSON.stringify(mapping?.badges || []),
-        mapping?.isNew ?? 0,
-        p.id
-      );
-
-      const parsedColors = JSON.parse(p.colors_json || '[]') as { name: string; hex: string }[];
-      const parsedSizes = JSON.parse(p.sizes_json || '["S","M","L"]') as string[];
-
+      // Colors
       const createdColors: { id: number; name: string }[] = [];
-      parsedColors.forEach((c, idx) => {
-        const cid = Number(insColor.run(p.id, c.name, c.hex, idx).lastInsertRowid);
-        createdColors.push({ id: cid, name: c.name });
-      });
+      for (let cIdx = 0; cIdx < meta.colors.length; cIdx++) {
+        const c = meta.colors[cIdx];
+        const cRes = await dbRun(
+          'INSERT INTO product_colors (product_id, name, hex, display_order, is_active) VALUES (?, ?, ?, ?, 1)',
+          [productId, c.name, c.hex, cIdx]
+        );
+        createdColors.push({ id: cRes.lastInsertRowid, name: c.name });
+      }
 
-      // Attach existing product images to the primary color
-      if (createdColors[0]) {
-        db.prepare('UPDATE product_images SET color_id = ? WHERE product_id = ? AND color_id IS NULL').run(
-          createdColors[0].id,
-          p.id
+      const primaryColorId = createdColors[0]?.id ?? null;
+
+      // Product Images
+      const group = localReport?.groups.find((g) => g.productCode === code);
+      const count = group ? group.images.length : STATIC_PRODUCT_IMAGE_COUNTS[code] || 1;
+      for (let i = 0; i < count; i++) {
+        const outBase = `${code.toLowerCase()}-${i + 1}`;
+        let url = `${mediaPrefix}/products/${outBase}.webp`;
+        if (group && !useCloudMedia) {
+          url = await generateProductImageAsset(group.images[i].sourcePath, outBase);
+        }
+        await dbRun(
+          `INSERT INTO product_images (product_id, color_id, image_url, alt_text, display_order, is_primary)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [productId, primaryColorId, url, `${meta.name} — View ${i + 1}`, i, i === 0 ? 1 : 0]
         );
       }
 
-      // Create size-wise pricing & stock variants for each color x size
-      createdColors.forEach((col, cIdx) => {
-        parsedSizes.forEach((sizeName, sIdx) => {
-          const sizeRow = sizeLookup.get(sizeName) as { id: number } | undefined;
-          if (!sizeRow) return;
+      // Variants
+      for (let cIdx = 0; cIdx < createdColors.length; cIdx++) {
+        const col = createdColors[cIdx];
+        for (let sIdx = 0; sIdx < meta.sizes.length; sIdx++) {
+          const sizeName = meta.sizes[sIdx];
+          const sizeId = sizeIdMap.get(sizeName);
+          if (!sizeId) continue;
           const sizeSurcharge = sIdx >= 2 ? (sIdx - 1) * 200 : 0;
-          const regular = (p.compare_at_price && p.compare_at_price > p.price ? p.compare_at_price : p.price) + sizeSurcharge;
-          const sale = p.compare_at_price && p.compare_at_price > p.price ? p.price + sizeSurcharge : null;
-          const sku = `${p.product_code}-${col.name.replace(/[^A-Z0-9]/gi, '').slice(0, 3).toUpperCase()}-${sizeName.toUpperCase()}`;
+          const regular =
+            (meta.compare_at_price && meta.compare_at_price > meta.price
+              ? meta.compare_at_price
+              : meta.price) + sizeSurcharge;
+          const sale =
+            meta.compare_at_price && meta.compare_at_price > meta.price
+              ? meta.price + sizeSurcharge
+              : null;
+          const sku = `${code}-${col.name
+            .replace(/[^A-Z0-9]/gi, '')
+            .slice(0, 3)
+            .toUpperCase()}-${sizeName.toUpperCase()}`;
           const stock = Math.max(2, 12 - cIdx * 3 - sIdx);
-          insVariant.run(p.id, col.id, sizeRow.id, sku, regular, sale, stock);
-        });
-      });
-    }
+          await dbRun(
+            `INSERT INTO product_variants (
+              product_id, color_id, size_id, sku, regular_price, sale_price, stock_quantity, is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+            [productId, col.id, sizeId, sku, regular, sale, stock]
+          );
+        }
+      }
 
-    console.log('[seed] Backfilled normalized product colors, color galleries, and size-wise variants.');
+      // Collection Assignments
+      for (let idx = 0; idx < meta.collectionSlugs.length; idx++) {
+        const colRow = await dbGet<{ id: number }>(
+          'SELECT id FROM collections WHERE slug = ?',
+          [meta.collectionSlugs[idx]]
+        );
+        if (colRow) {
+          await dbRun(
+            'INSERT OR IGNORE INTO collection_products (collection_id, product_id, display_order) VALUES (?, ?, ?)',
+            [colRow.id, productId, idx]
+          );
+        }
+      }
+    }
   }
 
-  // 9. Seed PDP delivery & Shop with Confidence settings
-  const pdpExists = db.prepare('SELECT 1 FROM pdp_settings WHERE id = 1').get();
+  // 8. Seed PDP settings
+  const pdpExists = await dbGet('SELECT 1 as ok FROM pdp_settings WHERE id = 1');
   if (!pdpExists) {
     const defaultAssurances = [
       {
@@ -803,92 +834,11 @@ export async function seedDatabase(): Promise<void> {
       },
     ];
 
-    db.prepare(
+    await dbRun(
       `INSERT INTO pdp_settings (id, delivery_enabled, delivery_text, delivery_subtext, assurances_json)
-       VALUES (1, 1, 'FREE delivery on this item', 'Dispatched within 24–48 business hours.', ?)`
-    ).run(JSON.stringify(defaultAssurances));
-    console.log('[seed] Seeded default PDP delivery & Shop with Confidence settings.');
-  }
-
-  // 10. Backfill fabric, care_instructions, fit_notes for existing products if empty
-  const needSpecs = db
-    .prepare("SELECT id, product_code FROM products WHERE fabric = ''")
-    .all() as unknown as { id: number; product_code: string }[];
-
-  if (needSpecs.length > 0) {
-    const SPECS_MAP: Record<
-      string,
-      { fabric: string; care: string; fit: string; specs: { label: string; value: string }[] }
-    > = {
-      'PRO-01': {
-        fabric: 'Fine Swiss Voile Lawn with Pure Chiffon Dupatta',
-        care: 'Dry clean recommended. Steam iron on low heat.',
-        fit: 'Relaxed A-line tailored silhouette; model wears size S.',
-        specs: [
-          { label: 'Work', value: 'Zari & Resham Embroidery' },
-          { label: 'Pieces', value: '3 Piece (Shirt, Trouser, Dupatta)' },
-        ],
-      },
-      'PRO-02': {
-        fabric: '100% Combed Cotton Lawn',
-        care: 'Machine wash cold gentle cycle. Line dry in shade.',
-        fit: 'Unstitched 3-piece fabric set (customizable tailoring).',
-        specs: [
-          { label: 'Print', value: 'Botanical Digital Print' },
-          { label: 'Pieces', value: '3 Piece Unstitched' },
-        ],
-      },
-      'PRO-03': {
-        fabric: 'Handwoven Winter Khaddar & Wool-Blend Shawl',
-        care: 'Dry clean only to preserve handwoven texture.',
-        fit: 'Structured straight-cut shirt; model wears size S.',
-        specs: [
-          { label: 'Season', value: 'Autumn / Winter' },
-          { label: 'Pieces', value: '3 Piece with Woven Shawl' },
-        ],
-      },
-      'PRO-04': {
-        fabric: 'Luminous Self-Jacquard Cotton Blend',
-        care: 'Dry clean or gentle hand wash in cold water.',
-        fit: 'Classic straight-fit kurta; model wears size S.',
-        specs: [
-          { label: 'Detailing', value: 'Gota & Metallic Piping' },
-          { label: 'Pieces', value: '2 Piece (Shirt & Trouser)' },
-        ],
-      },
-      'PRO-05': {
-        fabric: 'Breathable European-Blend Linen',
-        care: 'Machine wash cold. Press with steam while slightly damp.',
-        fit: 'Tailored regular fit; model wears size M.',
-        specs: [
-          { label: 'Collar', value: 'Architectural Band Collar' },
-          { label: 'Pieces', value: '2 Piece Kurta Shalwar' },
-        ],
-      },
-      'PRO-06': {
-        fabric: 'Plush Micro-Velvet with Pure Silk Organza Dupatta',
-        care: 'Professional dry clean only. Store hung away from moisture.',
-        fit: 'Fluid evening silhouette; model wears size S.',
-        specs: [
-          { label: 'Embellishment', value: 'Antique Tilla & Marori' },
-          { label: 'Pieces', value: '3 Piece Couture Edit' },
-        ],
-      },
-    };
-
-    const updSpec = db.prepare(
-      'UPDATE products SET fabric = ?, care_instructions = ?, fit_notes = ?, specifications_json = ? WHERE id = ?'
+       VALUES (1, 1, 'FREE delivery on this item', 'Dispatched within 24–48 business hours.', ?)`,
+      [JSON.stringify(defaultAssurances)]
     );
-    for (const p of needSpecs) {
-      const m = SPECS_MAP[p.product_code] || {
-        fabric: 'Premium Natural Textile',
-        care: 'Dry clean recommended.',
-        fit: 'True to size.',
-        specs: [],
-      };
-      updSpec.run(m.fabric, m.care, m.fit, JSON.stringify(m.specs), p.id);
-    }
-    console.log('[seed] Backfilled product fabric, care, and fit specifications.');
   }
 }
 

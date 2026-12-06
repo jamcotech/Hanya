@@ -2,7 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer';
 import { z } from 'zod';
 import { env } from '../config/env.js';
-import { getDb } from '../db/database.js';
+import { dbAll, dbGet, dbRun } from '../db/adapter.js';
 import { type AuthenticatedRequest, requireAdmin } from '../middleware/auth.js';
 import {
   isAllowedUploadMime,
@@ -78,13 +78,11 @@ function serializeAdminReview(r: ReviewRow & { product_name?: string; product_sl
   };
 }
 
-export function getReviewSummaryForProduct(productId: number) {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT rating FROM product_reviews WHERE product_id = ? AND status = 'approved'`
-    )
-    .all(productId) as unknown as { rating: number }[];
+export async function getReviewSummaryForProduct(productId: number) {
+  const rows = await dbAll<{ rating: number }>(
+    `SELECT rating FROM product_reviews WHERE product_id = ? AND status = 'approved'`,
+    [productId]
+  );
 
   const breakdown: Record<1 | 2 | 3 | 4 | 5, number> = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
   let sum = 0;
@@ -158,11 +156,11 @@ publicReviewRouter.post(
   }
 );
 
-publicReviewRouter.get('/:slug/reviews', (req, res) => {
-  const db = getDb();
-  const prod = db
-    .prepare('SELECT id FROM products WHERE slug = ? AND is_active = 1')
-    .get(req.params.slug) as { id: number } | undefined;
+publicReviewRouter.get('/:slug/reviews', async (req, res) => {
+  const prod = await dbGet<{ id: number }>(
+    'SELECT id FROM products WHERE slug = ? AND is_active = 1',
+    [req.params.slug]
+  );
 
   if (!prod) {
     res.status(404).json({ success: false, error: 'Product not found.' });
@@ -175,28 +173,27 @@ publicReviewRouter.get('/:slug/reviews', (req, res) => {
   else if (sort === 'lowest') orderBy = 'rating ASC, created_at DESC';
   else if (sort === 'helpful') orderBy = 'helpful_count DESC, created_at DESC';
 
-  const rows = db
-    .prepare(
-      `SELECT * FROM product_reviews
-       WHERE product_id = ? AND status = 'approved'
-       ORDER BY ${orderBy}`
-    )
-    .all(prod.id) as unknown as ReviewRow[];
+  const rows = await dbAll<ReviewRow>(
+    `SELECT * FROM product_reviews
+     WHERE product_id = ? AND status = 'approved'
+     ORDER BY ${orderBy}`,
+    [prod.id]
+  );
 
   res.json({
     success: true,
     data: {
-      summary: getReviewSummaryForProduct(prod.id),
+      summary: await getReviewSummaryForProduct(prod.id),
       reviews: rows.map(serializePublicReview),
     },
   });
 });
 
-publicReviewRouter.post('/:slug/reviews', (req, res) => {
-  const db = getDb();
-  const prod = db
-    .prepare('SELECT id FROM products WHERE slug = ? AND is_active = 1')
-    .get(req.params.slug) as { id: number } | undefined;
+publicReviewRouter.post('/:slug/reviews', async (req, res) => {
+  const prod = await dbGet<{ id: number }>(
+    'SELECT id FROM products WHERE slug = ? AND is_active = 1',
+    [req.params.slug]
+  );
 
   if (!prod) {
     res.status(404).json({ success: false, error: 'Product not found.' });
@@ -216,15 +213,13 @@ publicReviewRouter.post('/:slug/reviews', (req, res) => {
   // Verified Purchase is only assigned when backed by an actual order record (none exists in this phase)
   const verifiedPurchase = 0;
 
-  const result = db
-    .prepare(
-      `INSERT INTO product_reviews (
-        product_id, order_item_id, customer_name, customer_email,
-        rating, review_title, review_body, review_images_json,
-        status, verified_purchase
-      ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 'pending', ?)`
-    )
-    .run(
+  const result = await dbRun(
+    `INSERT INTO product_reviews (
+      product_id, order_item_id, customer_name, customer_email,
+      rating, review_title, review_body, review_images_json,
+      status, verified_purchase
+    ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+    [
       prod.id,
       d.customer_name,
       d.customer_email.toLowerCase(),
@@ -232,8 +227,9 @@ publicReviewRouter.post('/:slug/reviews', (req, res) => {
       d.review_title,
       d.review_body,
       JSON.stringify(d.review_images),
-      verifiedPurchase
-    );
+      verifiedPurchase,
+    ]
+  );
 
   res.status(201).json({
     success: true,
@@ -245,21 +241,21 @@ publicReviewRouter.post('/:slug/reviews', (req, res) => {
   });
 });
 
-publicReviewRouter.post('/:slug/reviews/:id/helpful', (req, res) => {
+publicReviewRouter.post('/:slug/reviews/:id/helpful', async (req, res) => {
   const reviewId = Number(req.params.id);
-  const db = getDb();
-  const row = db
-    .prepare("SELECT id, helpful_count FROM product_reviews WHERE id = ? AND status = 'approved'")
-    .get(reviewId) as { id: number; helpful_count: number } | undefined;
+  const row = await dbGet<{ id: number; helpful_count: number }>(
+    "SELECT id, helpful_count FROM product_reviews WHERE id = ? AND status = 'approved'",
+    [reviewId]
+  );
 
   if (!row) {
     res.status(404).json({ success: false, error: 'Review not found.' });
     return;
   }
 
-  db.prepare('UPDATE product_reviews SET helpful_count = helpful_count + 1 WHERE id = ?').run(
-    reviewId
-  );
+  await dbRun('UPDATE product_reviews SET helpful_count = helpful_count + 1 WHERE id = ?', [
+    reviewId,
+  ]);
 
   res.json({ success: true, data: { id: reviewId, helpful_count: row.helpful_count + 1 } });
 });
@@ -268,21 +264,18 @@ publicReviewRouter.post('/:slug/reviews/:id/helpful', (req, res) => {
 
 adminReviewRouter.use(requireAdmin);
 
-adminReviewRouter.get('/', (req, res) => {
-  const db = getDb();
+adminReviewRouter.get('/', async (req, res) => {
   const statusFilter = String(req.query.status || '').trim();
   const ratingFilter = req.query.rating ? Number(req.query.rating) : null;
   const productIdFilter = req.query.productId ? Number(req.query.productId) : null;
   const q = String(req.query.q || '').trim().toLowerCase();
 
-  const allRows = db
-    .prepare(
-      `SELECT r.*, p.name as product_name, p.slug as product_slug
-       FROM product_reviews r
-       JOIN products p ON p.id = r.product_id
-       ORDER BY r.created_at DESC, r.id DESC`
-    )
-    .all() as unknown as (ReviewRow & { product_name: string; product_slug: string })[];
+  const allRows = await dbAll<ReviewRow & { product_name: string; product_slug: string }>(
+    `SELECT r.*, p.name as product_name, p.slug as product_slug
+     FROM product_reviews r
+     JOIN products p ON p.id = r.product_id
+     ORDER BY r.created_at DESC, r.id DESC`
+  );
 
   // Stats across all reviews
   let pending = 0;
@@ -334,7 +327,7 @@ const moderateSchema = z.object({
   admin_reply: z.string().trim().max(1000).optional(),
 });
 
-adminReviewRouter.patch('/:id/moderate', (req: AuthenticatedRequest, res) => {
+adminReviewRouter.patch('/:id/moderate', async (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   const parsed = moderateSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -345,10 +338,7 @@ adminReviewRouter.patch('/:id/moderate', (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM product_reviews WHERE id = ?').get(id) as unknown as
-    | ReviewRow
-    | undefined;
+  const existing = await dbGet<ReviewRow>('SELECT * FROM product_reviews WHERE id = ?', [id]);
   if (!existing) {
     res.status(404).json({ success: false, error: 'Review not found.' });
     return;
@@ -362,7 +352,7 @@ adminReviewRouter.patch('/:id/moderate', (req: AuthenticatedRequest, res) => {
     changes: d,
   });
 
-  db.prepare(
+  await dbRun(
     `UPDATE product_reviews SET
       status = ?,
       review_title = ?,
@@ -370,27 +360,31 @@ adminReviewRouter.patch('/:id/moderate', (req: AuthenticatedRequest, res) => {
       admin_reply = ?,
       moderation_history_json = ?,
       updated_at = datetime('now')
-     WHERE id = ?`
-  ).run(
-    d.status ?? existing.status,
-    d.review_title ?? existing.review_title,
-    d.review_body ?? existing.review_body,
-    d.admin_reply ?? existing.admin_reply,
-    JSON.stringify(history),
-    id
+     WHERE id = ?`,
+    [
+      d.status ?? existing.status,
+      d.review_title ?? existing.review_title,
+      d.review_body ?? existing.review_body,
+      d.admin_reply ?? existing.admin_reply,
+      JSON.stringify(history),
+      id,
+    ]
   );
 
-  const updated = db
-    .prepare(
-      `SELECT r.*, p.name as product_name, p.slug as product_slug
-       FROM product_reviews r JOIN products p ON p.id = r.product_id WHERE r.id = ?`
-    )
-    .get(id) as unknown as ReviewRow & { product_name: string; product_slug: string };
+  const updated = await dbGet<ReviewRow & { product_name: string; product_slug: string }>(
+    `SELECT r.*, p.name as product_name, p.slug as product_slug
+     FROM product_reviews r JOIN products p ON p.id = r.product_id WHERE r.id = ?`,
+    [id]
+  );
+  if (!updated) {
+    res.status(404).json({ success: false, error: 'Review not found.' });
+    return;
+  }
 
   res.json({ success: true, data: serializeAdminReview(updated) });
 });
 
-adminReviewRouter.post('/bulk', (req: AuthenticatedRequest, res) => {
+adminReviewRouter.post('/bulk', async (req: AuthenticatedRequest, res) => {
   const ids = z.array(z.number().int().positive()).min(1).safeParse(req.body?.ids);
   const status = z.enum(['approved', 'rejected']).safeParse(req.body?.status);
   if (!ids.success || !status.success) {
@@ -398,18 +392,17 @@ adminReviewRouter.post('/bulk', (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const db = getDb();
   const placeholders = ids.data.map(() => '?').join(',');
-  db.prepare(
-    `UPDATE product_reviews SET status = ?, updated_at = datetime('now') WHERE id IN (${placeholders})`
-  ).run(status.data, ...ids.data);
+  await dbRun(
+    `UPDATE product_reviews SET status = ?, updated_at = datetime('now') WHERE id IN (${placeholders})`,
+    [status.data, ...ids.data]
+  );
 
   res.json({ success: true, data: { updatedCount: ids.data.length, status: status.data } });
 });
 
-adminReviewRouter.delete('/:id', (req, res) => {
+adminReviewRouter.delete('/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const db = getDb();
-  db.prepare('DELETE FROM product_reviews WHERE id = ?').run(id);
+  await dbRun('DELETE FROM product_reviews WHERE id = ?', [id]);
   res.json({ success: true, data: { id } });
 });

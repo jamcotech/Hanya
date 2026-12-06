@@ -1,3 +1,4 @@
+import { put } from '@vercel/blob';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,8 +39,6 @@ export async function processAndSaveUploadedImage(
   sizeBytes: number;
   format: string;
 }> {
-  ensureUploadDirs();
-
   let metadata: sharp.Metadata;
   try {
     metadata = await sharp(buffer).metadata();
@@ -52,9 +51,6 @@ export async function processAndSaveUploadedImage(
   }
 
   const filename = `${crypto.randomUUID()}.webp`;
-  const relativePath = `/uploads/${variant}/${filename}`;
-  const outputPath = path.join(env.uploadDir, variant, filename);
-
   const pipeline = sharp(buffer).rotate();
   if (variant === 'desktop') {
     pipeline.resize({ width: 1920, withoutEnlargement: true });
@@ -62,7 +58,29 @@ export async function processAndSaveUploadedImage(
     pipeline.resize({ width: 1080, withoutEnlargement: true });
   }
 
-  const info = await pipeline.webp({ quality: variant === 'desktop' ? 86 : 84 }).toFile(outputPath);
+  const { data: outBuf, info } = await pipeline
+    .webp({ quality: variant === 'desktop' ? 86 : 84 })
+    .toBuffer({ resolveWithObject: true });
+
+  if (env.blobReadWriteToken) {
+    const blob = await put(`uploads/${variant}/${filename}`, outBuf, {
+      access: 'public',
+      contentType: 'image/webp',
+      token: env.blobReadWriteToken,
+    });
+    return {
+      url: blob.url,
+      width: info.width,
+      height: info.height,
+      sizeBytes: info.size,
+      format: 'webp',
+    };
+  }
+
+  ensureUploadDirs();
+  const relativePath = `/uploads/${variant}/${filename}`;
+  const outputPath = path.join(env.uploadDir, variant, filename);
+  fs.writeFileSync(outputPath, outBuf);
 
   return {
     url: relativePath,
@@ -231,8 +249,6 @@ export async function processAndSaveFolderImage(
   buffer: Buffer,
   folder: 'banners' | 'products' | 'reviews'
 ): Promise<{ url: string; width: number; height: number; sizeBytes: number }> {
-  ensureUploadDirs();
-
   let metadata: sharp.Metadata;
   try {
     metadata = await sharp(buffer).metadata();
@@ -245,14 +261,31 @@ export async function processAndSaveFolderImage(
   }
 
   const filename = `${crypto.randomUUID()}.webp`;
-  const outPath = path.join(env.uploadDir, folder, filename);
   const maxWidth = folder === 'banners' ? 1920 : 1000;
 
-  const info = await sharp(buffer)
+  const { data: outBuf, info } = await sharp(buffer)
     .rotate()
     .resize({ width: maxWidth, withoutEnlargement: true })
     .webp({ quality: 85 })
-    .toFile(outPath);
+    .toBuffer({ resolveWithObject: true });
+
+  if (env.blobReadWriteToken) {
+    const blob = await put(`uploads/${folder}/${filename}`, outBuf, {
+      access: 'public',
+      contentType: 'image/webp',
+      token: env.blobReadWriteToken,
+    });
+    return {
+      url: blob.url,
+      width: info.width,
+      height: info.height,
+      sizeBytes: info.size,
+    };
+  }
+
+  ensureUploadDirs();
+  const outPath = path.join(env.uploadDir, folder, filename);
+  fs.writeFileSync(outPath, outBuf);
 
   return {
     url: `/uploads/${folder}/${filename}`,
