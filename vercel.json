@@ -3,6 +3,11 @@
   "installCommand": "npm --prefix backend install --include=dev && npm --prefix frontend install --include=dev",
   "buildCommand": "npm --prefix backend run build && npm --prefix frontend run build",
   "outputDirectory": "frontend/dist",
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "backend/src/db/migrations/**"
+    }
+  },
   "rewrites": [
     {
       "source": "/api/(.*)",

@@ -19,7 +19,9 @@ export const env = {
   databaseUrl: process.env.DATABASE_URL || '',
   blobReadWriteToken: process.env.BLOB_READ_WRITE_TOKEN || '',
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5173',
-  databasePath: resolveFromBackend(process.env.DATABASE_PATH || '../storage/database/hero_store.db'),
+  databasePath: process.env.VERCEL
+    ? '/tmp/hero_store.db'
+    : resolveFromBackend(process.env.DATABASE_PATH || '../storage/database/hero_store.db'),
   uploadDir: resolveFromBackend(process.env.UPLOAD_DIR || '../storage/uploads'),
   maxUploadSizeMb: Number(process.env.MAX_UPLOAD_SIZE_MB || 10),
   jwtSecret: process.env.JWT_SECRET || 'dev-fallback-secret-change-in-production-32chars',

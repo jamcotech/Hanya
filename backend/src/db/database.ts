@@ -32,7 +32,10 @@ export function runMigrations(): void {
     );
   `);
 
-  const migrationsDir = path.join(__dirname, 'migrations');
+  const localMigrationsDir = path.join(__dirname, 'migrations');
+  const migrationsDir = fs.existsSync(localMigrationsDir)
+    ? localMigrationsDir
+    : path.resolve(process.cwd(), 'backend', 'src', 'db', 'migrations');
   if (!fs.existsSync(migrationsDir)) return;
 
   const files = fs
